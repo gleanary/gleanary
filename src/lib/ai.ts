@@ -1,8 +1,5 @@
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
-import { eq } from 'drizzle-orm';
-import { db } from '@/db';
-import { articles } from '@/db/schema';
 import { logger } from '@/lib/logger';
 import { ExternalServiceError, ValidationError } from '@/lib/errors';
 import { getConfig } from '@/lib/settings';
@@ -725,23 +722,4 @@ export async function generateConceptIndex(article: {
     resourceType: 'article',
     resourceId: article.id,
   });
-}
-
-/**
- * Fire-and-forget concept index generation. Non-blocking — errors are logged, not thrown.
- * @param articleId - Article ID for the DB update
- * @param articleRow - Article data passed to generateConceptIndex
- */
-export function scheduleConceptIndex(
-  articleId: number,
-  articleRow: Parameters<typeof generateConceptIndex>[0],
-): void {
-  generateConceptIndex(articleRow)
-    .then((aiIndex) => {
-      db.update(articles).set({ aiIndex }).where(eq(articles.id, articleId)).run();
-      logger.info({ event: 'ai_index_generated', articleId }, 'Concept index generated');
-    })
-    .catch((err) => {
-      logger.warn({ err, event: 'ai_index_failed', articleId }, 'Concept index generation failed');
-    });
 }

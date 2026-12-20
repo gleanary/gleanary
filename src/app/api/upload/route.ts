@@ -7,7 +7,7 @@ import { validatePdfMagicBytes, storePdf, getPdfPath, deletePdf } from '@/lib/pd
 import { preflightPdf, type PdfPreflightResult } from '@/lib/pdf-preflight';
 import { processPdfWithMistral, MAX_PDF_PAGES } from '@/lib/pdf-processor';
 import { sanitizeTitle } from '@/lib/text-utils';
-import { scheduleConceptIndex } from '@/lib/ai';
+import { onArticlesIngested } from '@/lib/enrichment';
 import { recordPageBasedUsage } from '@/lib/ai-usage';
 import { EncryptedPdfError, ValidationError } from '@/lib/errors';
 import { handleApiError } from '@/lib/api-error-handler';
@@ -125,12 +125,13 @@ export async function POST(req: NextRequest) {
         resourceId: article.id,
       });
 
-      scheduleConceptIndex(article.id, updated);
-
       logger.info(
         { event: 'pdf_uploaded', articleId: article.id, tier: 'mistral' },
         'PDF uploaded and extracted',
       );
+      // Once the OCR content is written: the hook's run reads the row at once
+      // (docs/modules/article-enrichment.md §7, case 2).
+      onArticlesIngested([article.id]);
 
       return NextResponse.json({ article: updated }, { status: 201 });
     }
@@ -139,6 +140,8 @@ export async function POST(req: NextRequest) {
       { event: 'pdf_uploaded_extraction_failed', articleId: article.id, reason: result.reason },
       'PDF saved but extraction failed; retry available in reader',
     );
+    // No content: the hook's run marks the article failed for good, until an OCR retry.
+    onArticlesIngested([article.id]);
 
     return NextResponse.json(
       { article, warning: result.reason, errorMessage: result.errorMessage },

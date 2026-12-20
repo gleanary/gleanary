@@ -16,6 +16,7 @@ import {
 } from '@/lib/models';
 import {
   ENRICH_MODES,
+  SOURCE_TYPES,
   hasEnrichPolicy,
   type EnrichMode,
   type EnrichPolicySourceType,
@@ -574,6 +575,20 @@ export function resolveEnrichMode(
   if (!hasEnrichPolicy(sourceType)) return 'auto';
   const stored = get(`enrich_mode_${sourceType}`);
   return ENRICH_MODE_SET.has(stored) ? (stored as EnrichMode) : ENRICH_MODE_DEFAULTS[sourceType];
+}
+
+/**
+ * The source types whose policy resolves to `mode`: what the ingestion hook, the auto sweep
+ * and the status route filter articles by.
+ * @param get - Setting lookup (`getConfig` in production, a plain lookup in tests)
+ * @param mode - The mode to select
+ * @returns The matching source types (possibly empty)
+ */
+export function sourceTypesWithMode(
+  get: (key: SettingKey) => string,
+  mode: EnrichMode,
+): SourceType[] {
+  return SOURCE_TYPES.filter((type) => resolveEnrichMode(get, type) === mode);
 }
 
 /** A level of the model chain that was rejected (unknown, retired or non-eligible id). */

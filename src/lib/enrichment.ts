@@ -1,11 +1,12 @@
 import 'server-only';
-import { eq, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, lt, ne, sql, type SQL } from 'drizzle-orm';
 import { db } from '@/db';
 import { articles, sources } from '@/db/schema';
 import { logger } from '@/lib/logger';
 import { callClaudeTool, requireAnthropicApiKey } from '@/lib/ai';
-import { getConfig, SETTINGS_SCHEMA } from '@/lib/settings';
+import { getConfig, getNumberConfig } from '@/lib/settings';
 import { getArticleTagVocabulary } from '@/lib/db-helpers';
+import { globalSingleton } from '@/lib/global-state';
 import { ConflictError, ExternalServiceError, NotFoundError, ValidationError } from '@/lib/errors';
 import { parseAiTags } from '@/lib/text-utils';
 import {
@@ -18,6 +19,7 @@ import {
   resolveEnrichMode,
   resolveEnrichModel,
   selectEnrichContent,
+  sourceTypesWithMode,
 } from '@/lib/enrichment-core';
 import type {
   Article,
@@ -28,18 +30,64 @@ import type {
   SourceType,
 } from '@/types';
 
-/**
- * Runs in flight, keyed by article id. Kept on `globalThis` rather than a module `const`:
- * from Session 4 the queue runs from `instrumentation.ts`, which Next.js may load as a
- * separate module instance from the route handlers, and dev HMR reloads modules.
- */
+/** Workers of the live queue that may call Claude at the same time (§2.5). */
+export const ENRICH_CONCURRENCY = 2;
+
+/** Ids per `IN (...)` list, well under SQLite's bound-parameter limit. */
+const ID_CHUNK_SIZE = 500;
+
+/** Runs in flight and the live queue are process-wide (see `global-state.ts`). */
 const IN_FLIGHT_KEY = Symbol.for('gleanary.enrich.inFlight');
+const QUEUE_KEY = Symbol.for('gleanary.enrich.queue');
+
+interface EnrichQueueState {
+  /** Article ids waiting for a worker, in arrival order. */
+  waiting: number[];
+  /** Workers currently running. */
+  running: number;
+  /** `drainEnrichQueue` callers, resolved when no id waits and no worker runs. */
+  idleWaiters: Array<() => void>;
+}
 
 function inFlightRuns(): Map<number, Promise<EnrichResult>> {
-  const scope = globalThis as typeof globalThis & {
-    [IN_FLIGHT_KEY]?: Map<number, Promise<EnrichResult>>;
-  };
-  return (scope[IN_FLIGHT_KEY] ??= new Map());
+  return globalSingleton(IN_FLIGHT_KEY, () => new Map());
+}
+
+function queueState(): EnrichQueueState {
+  return globalSingleton(QUEUE_KEY, () => ({ waiting: [], running: 0, idleWaiters: [] }));
+}
+
+/** One `UPDATE … WHERE id IN (…)` per chunk of ids. */
+function updateEnrichByIds(
+  ids: number[],
+  values: Partial<Pick<Article, 'enrichStatus' | 'enrichBatchId'>>,
+) {
+  for (let i = 0; i < ids.length; i += ID_CHUNK_SIZE) {
+    db.update(articles)
+      .set(values)
+      .where(inArray(articles.id, ids.slice(i, i + ID_CHUNK_SIZE)))
+      .run();
+  }
+}
+
+/**
+ * The articles the background paths may pick up: in one of `statuses`, under the attempt cap,
+ * not awaiting sender review, from a source whose type is in `types`. The auto sweep and the
+ * status route filter by this; the batch path (Session 5) will too.
+ * @param types - Source types (an empty list matches nothing)
+ * @param statuses - Enrichment statuses to include
+ * @returns The `WHERE` predicate on `articles`
+ */
+export function enrichCandidateWhere(types: SourceType[], statuses: EnrichStatus[]): SQL {
+  return and(
+    inArray(
+      articles.sourceId,
+      db.select({ id: sources.id }).from(sources).where(inArray(sources.type, types)),
+    ),
+    inArray(articles.enrichStatus, statuses),
+    lt(articles.enrichAttempts, ENRICH_MAX_ATTEMPTS),
+    ne(articles.status, 'pending_review'),
+  )!;
 }
 
 /**
@@ -58,18 +106,6 @@ export function resolveEnrichPolicy(sourceType: SourceType): { mode: EnrichMode;
     );
   }
   return { mode, model };
-}
-
-/**
- * `enrich_max_input_tokens` as a number. The validator keeps stored values in range, but a
- * hand-edited row would turn the budget into NaN and `truncateToBudget` into an empty cut,
- * so anything non-positive falls back to the schema default.
- */
-function maxInputTokensSetting(): number {
-  const value = Number(getConfig('enrich_max_input_tokens'));
-  return Number.isFinite(value) && value > 0
-    ? value
-    : Number(SETTINGS_SCHEMA.enrich_max_input_tokens.defaultValue);
 }
 
 /** The columns `toView` reads; also what the success `UPDATE` returns. */
@@ -184,10 +220,10 @@ function prepareRun(
 
 /**
  * Enriches one article: summary, tags and concept index from one Claude call (§2.5, single
- * run). Everything that enriches goes through here: the route (`manual: true`), and from
- * Session 4 the queue and the sweep. Nothing is awaited before the run is registered in the
- * in-flight map, so two concurrent calls for one article share one Claude call. No status
- * write touches `updated_at`.
+ * run). Everything that enriches goes through here: `enrichNow` (the route, `manual: true`)
+ * and the live queue's workers (the hook and the sweep). Nothing is awaited before the run is
+ * registered in the in-flight map, so two concurrent calls for one article share one Claude
+ * call. No status write touches `updated_at`.
  * @param id - Article id
  * @param options - `force` regenerates a `done` article; `manual` resets the attempt count
  * @returns The enriched view and whether it came from the stored result
@@ -240,7 +276,8 @@ async function runEnrichment(input: RunInput): Promise<EnrichResult> {
       language,
       vocabulary,
       content: input.content,
-      maxInputTokens: maxInputTokensSetting(),
+      // A non-positive budget would make `truncateToBudget` an empty cut: fall back to the default.
+      maxInputTokens: getNumberConfig('enrich_max_input_tokens', 1),
     });
 
     const { input: payload, stopReason } = await callClaudeTool(
@@ -323,4 +360,189 @@ async function runEnrichment(input: RunInput): Promise<EnrichResult> {
     'Article enriched',
   );
   return { article: toView(updated), cached: false };
+}
+
+// --- Live queue and ingestion hook (§2.5, Session 4) ---
+
+/**
+ * Whether background enrichment (the ingestion hook and the scheduler, recovery included) is
+ * switched off by `ENRICH_BACKGROUND_DISABLED=true`. Read from the environment, never from
+ * Settings; `POST /api/articles/[id]/enrich` is unaffected.
+ * @returns True when the switch is set
+ */
+export function isEnrichBackgroundDisabled(): boolean {
+  return process.env.ENRICH_BACKGROUND_DISABLED === 'true';
+}
+
+/**
+ * Size of the in-process queue. For tests and logs: the status route counts the DB instead.
+ * @returns Ids waiting for a worker, and workers running
+ */
+export function enrichQueueStats(): { waiting: number; running: number } {
+  const { waiting, running } = queueState();
+  return { waiting: waiting.length, running };
+}
+
+/**
+ * Resolves once no id waits and no worker runs, at once when the queue is idle. Lets tests
+ * await background runs.
+ * @returns A promise settled when the queue is idle
+ */
+export function drainEnrichQueue(): Promise<void> {
+  return new Promise((resolve) => {
+    queueState().idleWaiters.push(resolve);
+    pumpQueue();
+  });
+}
+
+/**
+ * One worker run. Errors are logged, never thrown. `enrichArticle` throws before any write
+ * when it can't start (no API key, pending review, deleted article), which would leave the
+ * row `queued` for good, since the sweep reads only `none` and `failed`: such a row goes back
+ * to `none`, attempts untouched. A failed call already wrote `failed` and logged it.
+ */
+async function runQueued(id: number): Promise<void> {
+  try {
+    await enrichArticle(id);
+  } catch (error) {
+    const reset =
+      db
+        .update(articles)
+        .set({ enrichStatus: 'none' })
+        .where(and(eq(articles.id, id), eq(articles.enrichStatus, 'queued')))
+        .run().changes > 0;
+    if (reset) {
+      logger.warn(
+        { err: error, event: 'enrich_queue_run_failed', articleId: id },
+        'Queued enrichment could not start; article reset to none',
+      );
+    } else {
+      logger.debug({ event: 'enrich_queue_run_failed', articleId: id }, 'Queued enrichment failed');
+    }
+  }
+}
+
+/** Starts workers while there is capacity and work, and wakes drain waiters once idle. */
+function pumpQueue(): void {
+  const state = queueState();
+  while (state.running < ENRICH_CONCURRENCY && state.waiting.length > 0) {
+    const id = state.waiting.shift()!;
+    state.running += 1;
+    void runQueued(id)
+      .catch((error: unknown) => {
+        // The reset write inside runQueued can itself fail (locked or closed DB): a
+        // fire-and-forget rejection would otherwise take the process down.
+        logger.error(
+          { err: error, event: 'enrich_queue_worker_crashed', articleId: id },
+          'Enrichment worker crashed',
+        );
+      })
+      .finally(() => {
+        state.running -= 1;
+        pumpQueue();
+      });
+  }
+  if (state.running === 0 && state.waiting.length === 0) {
+    for (const resolve of state.idleWaiters.splice(0)) resolve();
+  }
+}
+
+/**
+ * Marks articles `queued` and adds them to the live queue. An id already waiting or in
+ * flight is skipped. Callers (the ingestion hook, the auto sweep) check the API key first, so
+ * a worker rarely bounces.
+ * @param ids - Article ids
+ */
+export function enqueueForEnrichment(ids: number[]): void {
+  const state = queueState();
+  const inFlight = inFlightRuns();
+  const fresh = [...new Set(ids)].filter((id) => !state.waiting.includes(id) && !inFlight.has(id));
+  if (fresh.length === 0) return;
+  updateEnrichByIds(fresh, { enrichStatus: 'queued' });
+  state.waiting.push(...fresh);
+  logger.debug({ event: 'enrich_enqueued', count: fresh.length }, 'Articles queued');
+  pumpQueue();
+}
+
+/**
+ * The ingestion hook: called once per ingestion run, after the inserts, at every ingestion
+ * site (§2.5). Resolves each article's policy by source type: `auto` articles are queued,
+ * unless the run holds more of them than `enrich_bulk_threshold` (A1), in which case they
+ * are stored as `batched` with a NULL batch id for the batch path to submit. `lazy` and
+ * `batch` articles stay `none`. No API key or `ENRICH_BACKGROUND_DISABLED` makes it a silent
+ * no-op. It never throws into the ingestion path.
+ * @param ids - The ids inserted by the run (an empty list is fine)
+ */
+export function onArticlesIngested(ids: number[]): void {
+  try {
+    if (ids.length === 0 || isEnrichBackgroundDisabled() || !getConfig('anthropic_api_key')) {
+      return;
+    }
+    const autoTypes = sourceTypesWithMode(getConfig, 'auto');
+    const autoIds: number[] = [];
+    for (let i = 0; i < ids.length; i += ID_CHUNK_SIZE) {
+      const rows = db
+        .select({ id: articles.id })
+        .from(articles)
+        .innerJoin(sources, eq(sources.id, articles.sourceId))
+        .where(
+          and(
+            inArray(articles.id, ids.slice(i, i + ID_CHUNK_SIZE)),
+            inArray(sources.type, autoTypes),
+          ),
+        )
+        .all();
+      autoIds.push(...rows.map((row) => row.id));
+    }
+    if (autoIds.length === 0) return;
+
+    const threshold = getNumberConfig('enrich_bulk_threshold', 1);
+    if (autoIds.length > threshold) {
+      updateEnrichByIds(autoIds, { enrichStatus: 'batched', enrichBatchId: null });
+      logger.info(
+        { event: 'enrich_bulk_overflow', count: autoIds.length, threshold },
+        'Bulk ingestion routed to the batch path',
+      );
+      return;
+    }
+    enqueueForEnrichment(autoIds);
+  } catch (error) {
+    logger.error(
+      { err: error, event: 'enrich_ingest_hook_failed', count: ids.length },
+      'Enrichment ingestion hook failed',
+    );
+  }
+}
+
+/**
+ * Puts an article whose content was just (re)extracted back at the start of the lifecycle, so
+ * the caller can re-enter the ingestion hook: only from `failed` or `none`, so re-extracting
+ * an enriched PDF never re-enriches it (§7, cases 2 and 3).
+ * @param id - Article id
+ * @returns True when the article was reset (and the hook should run)
+ */
+export function resetEnrichmentForReingest(id: number): boolean {
+  return (
+    db
+      .update(articles)
+      .set({ enrichStatus: 'none', enrichAttempts: 0 })
+      .where(and(eq(articles.id, id), inArray(articles.enrichStatus, ['failed', 'none'])))
+      .run().changes > 0
+  );
+}
+
+/**
+ * Enriches one article now, for `POST /api/articles/[id]/enrich`: a waiting article is pulled
+ * out of the live queue first, then the run goes through `enrichArticle` with `manual: true`
+ * (so Retry resets the attempts), which also joins an in-flight run.
+ * @param id - Article id
+ * @param options - `force` regenerates a `done` article
+ * @returns The enriched view and whether it came from the stored result
+ * @throws The errors of `enrichArticle`
+ */
+export function enrichNow(id: number, options: { force?: boolean } = {}): Promise<EnrichResult> {
+  const { waiting } = queueState();
+  const index = waiting.indexOf(id);
+  if (index !== -1) waiting.splice(index, 1);
+  return enrichArticle(id, { force: options.force ?? false, manual: true });
 }

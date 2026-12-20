@@ -259,6 +259,20 @@ export interface EnrichResult {
 /** Response of `POST /api/articles/[id]/enrich`. */
 export type EnrichArticleResponse = EnrichResult;
 
+/** Response of `GET /api/ai/enrich/status` (§5). Every count is a DB count by `enrich_status`. */
+export interface EnrichStatusResponse {
+  queue: {
+    queued: number;
+    running: number;
+  };
+  /** `none` articles whose source resolves to `batch`, plus A1 overflow (`batched`, NULL batch id). */
+  waitingForBatch: number;
+  /** The 10 most recent batches, newest first; empty until the batch path ships (Session 5). */
+  batches: Array<Pick<AiBatch, 'id' | 'status' | 'requestCount' | 'submittedAt' | 'endedAt'>>;
+  /** `failed` articles that reached the attempt cap: the sweep no longer retries them. */
+  failed: number;
+}
+
 export const EXTRACTION_TIERS = ['pdfjs', 'jina', 'mistral', 'failed'] as const;
 export type ExtractionTier = (typeof EXTRACTION_TIERS)[number];
 export type ArticleStatus = 'inbox' | 'reading' | 'archived' | 'pending_review';

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { sources, articles } from '@/db/schema';
 import { updateNewsletterSchema, parseIdParam } from '@/lib/validators';
@@ -7,6 +7,7 @@ import { logger } from '@/lib/logger';
 import { withRoute } from '@/lib/api-error-handler';
 import { getSourceOrThrow } from '@/lib/db-helpers';
 import { ValidationError } from '@/lib/errors';
+import { onArticlesIngested } from '@/lib/enrichment';
 import type { RouteContext } from '@/types';
 
 /**
@@ -37,13 +38,20 @@ export const PATCH = withRoute(
 
     // Side effects when transitioning from pending
     if (wasPending && body.isBlocked === false) {
-      // Approving: move pending_review articles to inbox
-      db.update(articles).set({ status: 'inbox' }).where(eq(articles.sourceId, id)).run();
+      // Approving: move pending_review articles to inbox; they count as ingested now
+      const approved = db
+        .update(articles)
+        .set({ status: 'inbox' })
+        .where(and(eq(articles.sourceId, id), eq(articles.status, 'pending_review')))
+        .returning({ id: articles.id })
+        .all()
+        .map((row) => row.id);
 
       logger.info(
-        { event: 'newsletter_approved', sourceId: id },
+        { event: 'newsletter_approved', sourceId: id, articles: approved.length },
         'Newsletter sender approved, pending articles moved to inbox',
       );
+      onArticlesIngested(approved);
     } else if (wasPending && body.isBlocked === true) {
       // Blocking: delete pending articles
       db.delete(articles).where(eq(articles.sourceId, id)).run();

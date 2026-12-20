@@ -28,6 +28,14 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// The PDF branch re-enters the enrichment hook after a successful OCR retry; keep the
+// background queue (and its Claude calls) out of these tests.
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
 import { eq } from 'drizzle-orm';
 import { server, setupHandlers } from '../mocks/server';
 import { resetClient } from '@/lib/ai';
@@ -655,6 +663,73 @@ describe('AI Clean + Revert API', () => {
       const pdfCleanRow = usageRows.find((r) => r.feature === 'ai_clean_pdf');
       expect(pdfCleanRow).toBeDefined();
       expect(pdfCleanRow?.pagesProcessed).toBe(10);
+    });
+
+    describe('enrichment re-entry (OCR retry)', () => {
+      function setEnrich(
+        enrichStatus: 'none' | 'failed' | 'done' | 'queued',
+        enrichAttempts: number,
+      ) {
+        dbMock.mock
+          .db!.update(articles)
+          .set({
+            enrichStatus,
+            enrichAttempts,
+            ...(enrichStatus === 'done' && { aiSummary: '**x**' }),
+          })
+          .where(eq(articles.id, articleId))
+          .run();
+      }
+      function enrichRow() {
+        const row = dbMock.mock
+          .db!.select()
+          .from(articles)
+          .where(eq(articles.id, articleId))
+          .get()!;
+        return { enrichStatus: row.enrichStatus, enrichAttempts: row.enrichAttempts };
+      }
+
+      it.each([
+        ['failed', 3],
+        ['none', 0],
+      ] as const)(
+        'resets a %s PDF to none / 0 and calls the hook after a successful OCR',
+        async (status, attempts) => {
+          setEnrich(status, attempts);
+          mockOnArticlesIngested.mockClear();
+          const res = await cleanArticle(jsonReq('POST', '/api/ai/clean', { articleId }));
+          expect(res.status).toBe(200);
+          expect(enrichRow()).toEqual({ enrichStatus: 'none', enrichAttempts: 0 });
+          expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+          expect(mockOnArticlesIngested).toHaveBeenCalledWith([articleId]);
+        },
+      );
+
+      it.each(['done', 'queued'] as const)(
+        'leaves a %s PDF alone and does not call the hook',
+        async (status) => {
+          setEnrich(status, 0);
+          mockOnArticlesIngested.mockClear();
+          const res = await cleanArticle(jsonReq('POST', '/api/ai/clean', { articleId }));
+          expect(res.status).toBe(200);
+          expect(enrichRow()).toEqual({ enrichStatus: status, enrichAttempts: 0 });
+          expect(mockOnArticlesIngested).not.toHaveBeenCalled();
+        },
+      );
+
+      it('does not touch the status or call the hook when the OCR fails', async () => {
+        setEnrich('failed', 3);
+        mockOnArticlesIngested.mockClear();
+        server.use(
+          http.post('https://api.mistral.ai/v1/ocr', () =>
+            HttpResponse.json({ message: 'Internal error' }, { status: 500 }),
+          ),
+        );
+        const res = await cleanArticle(jsonReq('POST', '/api/ai/clean', { articleId }));
+        expect(res.status).toBe(503);
+        expect(enrichRow()).toEqual({ enrichStatus: 'failed', enrichAttempts: 3 });
+        expect(mockOnArticlesIngested).not.toHaveBeenCalled();
+      });
     });
 
     it('returns 422 for pageCount > 1000', async () => {

@@ -23,14 +23,11 @@ vi.mock('@/lib/pdf-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/pdf-storage')>();
   return { ...actual, storePdf: vi.fn(), readPdf: vi.fn(), deletePdf: vi.fn() };
 });
-vi.mock('@/lib/ai', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/ai')>();
-  return {
-    ...actual,
-    generateConceptIndex: vi.fn().mockResolvedValue(null),
-    scheduleConceptIndex: vi.fn(),
-  };
-});
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
 vi.mock('@/lib/ai-usage', () => ({ recordPageBasedUsage: vi.fn() }));
 
 import { eq } from 'drizzle-orm';
@@ -178,9 +175,39 @@ describe('POST /api/upload', () => {
     expect(mockProcessPdfWithMistral).not.toHaveBeenCalled();
   });
 
+  it('hands the new id to the enrichment hook once the OCR content is written', async () => {
+    // The hook's worker reads the row synchronously: the content must already be there.
+    let contentAtHook: string | null | undefined;
+    mockOnArticlesIngested.mockImplementationOnce(([id]: number[]) => {
+      contentAtHook = testDb.db
+        .select()
+        .from(articles)
+        .where(eq(articles.id, id!))
+        .get()?.contentMarkdown;
+    });
+    const res = await uploadPdf(multipartReq(pdfBuf(), 'paper.pdf'));
+    const { article } = await res.json();
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([article.id]);
+    expect(contentAtHook).toBe(article.contentMarkdown);
+    expect(contentAtHook).not.toBe('');
+    expect(mockProcessPdfWithMistral.mock.invocationCallOrder[0]).toBeLessThan(
+      mockOnArticlesIngested.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it('hands the new id to the enrichment hook after a failed OCR too', async () => {
+    mockProcessPdfWithMistral.mockResolvedValueOnce({ ok: false, reason: 'no_key' });
+    const res = await uploadPdf(multipartReq(pdfBuf(), 'paper.pdf'));
+    const { article } = await res.json();
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([article.id]);
+  });
+
   it('returns 400 for non-PDF magic bytes', async () => {
     const res = await uploadPdf(multipartReq(Buffer.from('not a pdf at all'), 'file.txt'));
     expect(res.status).toBe(400);
+    expect(mockOnArticlesIngested).not.toHaveBeenCalled();
   });
 
   it('returns 413 for file over 50MB', async () => {
@@ -214,6 +241,7 @@ describe('POST /api/upload', () => {
     expect(mockStorePdf).toHaveBeenCalled();
     expect(mockDeletePdf).toHaveBeenCalled();
     expect(mockProcessPdfWithMistral).not.toHaveBeenCalled();
+    expect(mockOnArticlesIngested).not.toHaveBeenCalled();
     expect(testDb.db.select().from(articles).all()).toHaveLength(0);
   });
 
@@ -432,6 +460,63 @@ describe('POST /api/articles/parse — PDF branch', () => {
     expect(article.originalFilePath).toBeTruthy();
     expect(article.extractionTier).toBe('mistral');
     expect(article.aiCleanedAt).toBeTruthy();
+  });
+
+  it('hands the new id to the enrichment hook after the OCR attempt, whatever its outcome', async () => {
+    let contentAtHook: string | null | undefined;
+    mockOnArticlesIngested.mockImplementationOnce(([id]: number[]) => {
+      contentAtHook = testDb.db
+        .select()
+        .from(articles)
+        .where(eq(articles.id, id!))
+        .get()?.contentMarkdown;
+    });
+    const ok = await parseArticle(
+      jsonReq('http://localhost/api/articles/parse', { url: 'https://example.com/paper.pdf' }),
+    );
+    const okArticle = (await ok.json()).article as { id: number; contentMarkdown: string };
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([okArticle.id]);
+    // Called once the OCR content is written: the hook's worker reads the row synchronously.
+    expect(contentAtHook).toBe(okArticle.contentMarkdown);
+    expect(contentAtHook).not.toBe('');
+    expect(mockProcessPdfWithMistral.mock.invocationCallOrder[0]).toBeLessThan(
+      mockOnArticlesIngested.mock.invocationCallOrder[0]!,
+    );
+
+    // A different PDF body, or the content-hash dedup answers 409 for the second import
+    server.use(
+      http.get(
+        'https://example.com/other.pdf',
+        () =>
+          new HttpResponse(Buffer.from('%PDF-1.4 another document'), {
+            headers: { 'Content-Type': 'application/pdf' },
+          }),
+      ),
+    );
+    mockProcessPdfWithMistral.mockResolvedValueOnce({ ok: false, reason: 'mistral_error' });
+    const failed = await parseArticle(
+      jsonReq('http://localhost/api/articles/parse', { url: 'https://example.com/other.pdf' }),
+    );
+    expect(failed.status).toBe(201);
+    const failedId = (await failed.json()).article.id as number;
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(2);
+    expect(mockOnArticlesIngested).toHaveBeenLastCalledWith([failedId]);
+  });
+
+  it('hands a non-PDF web article to the enrichment hook', async () => {
+    server.use(
+      http.get(
+        'https://r.jina.ai/*',
+        () => new HttpResponse(articleHtml, { headers: { 'Content-Type': 'text/html' } }),
+      ),
+    );
+    const res = await parseArticle(
+      jsonReq('http://localhost/api/articles/parse', { url: 'https://example.com/article' }),
+    );
+    expect(res.status).toBe(201);
+    const { article } = await res.json();
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([article.id]);
   });
 
   it('creates PDF article when magic bytes match despite wrong content-type', async () => {

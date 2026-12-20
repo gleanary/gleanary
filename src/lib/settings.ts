@@ -150,6 +150,19 @@ export function getConfig(key: SettingKey): string {
 }
 
 /**
+ * A numeric setting. The validator keeps stored values in range, but a hand-edited row would
+ * turn a budget into NaN, so a value that is not a finite number of at least `min` falls back
+ * to the schema default.
+ * @param key - A known setting key with a numeric default
+ * @param min - Smallest acceptable value (default: any finite number)
+ * @returns The resolved number
+ */
+export function getNumberConfig(key: SettingKey, min = -Infinity): number {
+  const value = Number(getConfig(key));
+  return Number.isFinite(value) && value >= min ? value : Number(SETTINGS_SCHEMA[key].defaultValue);
+}
+
+/**
  * Mask a secret value for display: show only last 4 chars.
  * @param value - The secret value
  * @returns Masked string like '••••••••xxxx'

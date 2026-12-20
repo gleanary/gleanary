@@ -11,6 +11,7 @@ import {
   resolveArticleSourceId,
 } from '@/lib/db-helpers';
 import { computeWordCount } from '@/lib/text-utils';
+import { onArticlesIngested } from '@/lib/enrichment';
 
 /**
  * GET /api/articles — List articles with filtering, sorting, and pagination.
@@ -133,5 +134,6 @@ export const POST = withRoute('POST /api/articles', async (req: NextRequest) => 
     .get()!;
 
   logger.info({ event: 'article_saved', articleId: article.id, url: data.url }, 'Article saved');
+  onArticlesIngested([article.id]);
   return NextResponse.json({ article }, { status: 201 });
 });

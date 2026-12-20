@@ -98,6 +98,12 @@ export default defineConfig({
             AUTH_DISABLED: '',
           }
         : { AUTH_DISABLED: 'true' }),
+      // No background enrichment during E2E, local or CI: with a real key the ingestion
+      // hook and the auto sweep would pay for a Sonnet call per fixture article (the dev
+      // DB is mostly E2E fixtures saved "now"); with the CI dummy key every created
+      // article would fail three times in the background while specs run.
+      // POST /api/articles/[id]/enrich still works.
+      ENRICH_BACKGROUND_DISABLED: 'true',
       // CI only: a dummy Anthropic key turns AI features on for every spec (only
       // context-panel.spec.ts stubs /api/ai/** in the browser). Server-side SDK calls,
       // which page.route cannot intercept, go to a closed local port instead of Anthropic.

@@ -3,10 +3,11 @@ import { NextRequest } from 'next/server';
 
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
-// The parse route schedules a background concept index; keep it out of these tests
-vi.mock('@/lib/ai', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/ai')>()),
-  scheduleConceptIndex: vi.fn(),
+// The ingestion sites hand new ids to the enrichment hook; keep the background queue out
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
 }));
 
 import { eq } from 'drizzle-orm';
@@ -389,6 +390,21 @@ describe('Article source resolution', () => {
       expect(res.status).toBe(422);
     }
     expect(db().select().from(articles).all()).toHaveLength(0);
+  });
+
+  it('POST /api/articles/parse (HTML) hands the new id to the enrichment hook', async () => {
+    mockOnArticlesIngested.mockClear();
+    const res = await parseArticle(
+      jsonReq('POST', '/api/articles/parse', {
+        url: 'https://example.com/hooked',
+        html: '<html><body><p>Body text long enough to parse.</p></body></html>',
+      }),
+    );
+
+    expect(res.status).toBe(201);
+    const { article } = await res.json();
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([article.id]);
   });
 
   it('POST /api/articles/parse with an unknown sourceId returns 422 before fetching', async () => {

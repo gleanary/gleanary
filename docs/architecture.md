@@ -209,6 +209,11 @@ External input:
              no FK) plus articles_enrich_status_idx to articles (additive, no rebuild),
              creates ai_batches, and marks rows with a non-blank ai_summary as
              enrich_status 'done'. See docs/modules/article-enrichment.md §4.2–§4.3.
+  Migration: 0026_enrich_status_catch_up.sql (data only, no schema change) repeats that
+             backfill for rows still 'none' with a non-blank ai_summary: articles the old
+             Generate button summarized between the Session 3 and Session 4–6 deploys,
+             which the auto sweep would otherwise re-enrich. See
+             docs/modules/article-enrichment.md §11, "Status catch-up migration".
   Backfill existing rows: npx tsx scripts/backfill-content-markdown.ts
   Backfill highlight anchors (run only after the dual v1/v2 reader ships — Module 20 session 2):
              npx tsx scripts/backfill-highlight-anchors.ts

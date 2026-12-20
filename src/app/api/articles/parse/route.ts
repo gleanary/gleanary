@@ -10,7 +10,7 @@ import { preflightPdf, type PdfPreflightResult } from '@/lib/pdf-preflight';
 import { processPdfWithMistral, MAX_PDF_PAGES } from '@/lib/pdf-processor';
 import { sanitizeTitle } from '@/lib/text-utils';
 import { safeFetch } from '@/lib/fetch-utils';
-import { scheduleConceptIndex } from '@/lib/ai';
+import { onArticlesIngested } from '@/lib/enrichment';
 import { recordPageBasedUsage } from '@/lib/ai-usage';
 import { EncryptedPdfError, ValidationError } from '@/lib/errors';
 import { logger } from '@/lib/logger';
@@ -71,7 +71,7 @@ export async function POST(req: NextRequest) {
         { event: 'article_parsed_and_saved', articleId: htmlArticle.id, url: data.url },
         'Article parsed and saved',
       );
-      scheduleConceptIndex(htmlArticle.id, htmlArticle);
+      onArticlesIngested([htmlArticle.id]);
       return NextResponse.json({ article: htmlArticle }, { status: 201 });
     }
 
@@ -178,8 +178,6 @@ export async function POST(req: NextRequest) {
           resourceId: pdfArticle.id,
         });
 
-        scheduleConceptIndex(pdfArticle.id, updated);
-
         logger.info(
           {
             event: 'pdf_parsed_from_url',
@@ -189,6 +187,9 @@ export async function POST(req: NextRequest) {
           },
           'PDF article created from URL',
         );
+        // Once the OCR content is written: the hook's run reads the row at once
+        // (docs/modules/article-enrichment.md §7, case 2).
+        onArticlesIngested([pdfArticle.id]);
 
         return NextResponse.json({ article: updated }, { status: 201 });
       }
@@ -202,6 +203,8 @@ export async function POST(req: NextRequest) {
         },
         'PDF saved but extraction failed; retry available in reader',
       );
+      // No content: the hook's run marks the article failed for good, until an OCR retry.
+      onArticlesIngested([pdfArticle.id]);
 
       return NextResponse.json(
         { article: pdfArticle, warning: result.reason, errorMessage: result.errorMessage },
@@ -243,7 +246,7 @@ export async function POST(req: NextRequest) {
       { event: 'article_parsed_and_saved', articleId: webArticle.id, url: data.url },
       'Article parsed and saved',
     );
-    scheduleConceptIndex(webArticle.id, webArticle);
+    onArticlesIngested([webArticle.id]);
     return NextResponse.json({ article: webArticle }, { status: 201 });
   } catch (error) {
     if (error instanceof EncryptedPdfError) {

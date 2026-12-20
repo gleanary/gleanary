@@ -183,6 +183,13 @@
       "when": 1794315414107,
       "tag": "0025_enrichment_state",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797771420828,
+      "tag": "0026_enrich_status_catch_up",
+      "breakpoints": true
     }
   ]
 }

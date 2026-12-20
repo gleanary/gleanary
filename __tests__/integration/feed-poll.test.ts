@@ -12,6 +12,12 @@ vi.mock('dns/promises', () => ({
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
 
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
 // Import after mocking
 import { POST } from '@/app/api/feeds/poll/route';
 import { db } from '@/db';
@@ -93,6 +99,32 @@ describe('POST /api/feeds/poll', () => {
     expect(res.status).toBe(200);
     expect(body.results).toHaveLength(1);
     expect(body.results[0].feedId).toBe(row[0]!.id);
+  });
+
+  it('a sourceId poll hands the new ids to the enrichment hook (pollFeed called directly)', async () => {
+    mockOnArticlesIngested.mockClear();
+    const row = db
+      .insert(sources)
+      .values({
+        type: 'rss_feed',
+        name: 'Test Blog',
+        feedUrl: 'https://testblog.com/feed.xml',
+        pollInterval: 30,
+      })
+      .returning()
+      .get()!;
+
+    const res = await POST(jsonReq({ sourceId: row.id }));
+    expect(res.status).toBe(200);
+
+    const ids = db
+      .select({ id: articles.id })
+      .from(articles)
+      .all()
+      .map((r) => r.id);
+    expect(ids).toHaveLength(2);
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith(ids);
   });
 
   it('returns 404 when sourceId does not exist', async () => {

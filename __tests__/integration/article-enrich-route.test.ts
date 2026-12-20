@@ -1,21 +1,24 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { http, HttpResponse } from 'msw';
-import { eq } from 'drizzle-orm';
 import { server, setupHandlers } from '../mocks/server';
 
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
 
-import { insertTestArticle } from './setup';
-import { articles } from '@/db/schema';
+import { getTestArticle, insertTestArticle } from './setup';
 import { resetClient } from '@/lib/ai';
 import { clearSettingsCache } from '@/lib/settings';
+import { drainEnrichQueue, enrichQueueStats, onArticlesIngested } from '@/lib/enrichment';
 import { POST as enrich } from '@/app/api/articles/[id]/enrich/route';
 import toolFixture from '../mocks/fixtures/claude-tool-response.json';
+import { MESSAGES_URL } from '../mocks/anthropic-model-tripwire';
+import { holdClaude, releaseClaude, tick } from '../mocks/claude-gate';
 
-const MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 let claudeCalls = 0;
+const countCall = () => {
+  claudeCalls += 1;
+};
 
 setupHandlers(
   http.post(MESSAGES_URL, () => {
@@ -34,28 +37,48 @@ function req(id: string | number, body?: string) {
 
 function seed(values: Partial<Parameters<typeof insertTestArticle>[1]> = {}) {
   return insertTestArticle(dbMock.mock.db!, {
-    url: `https://example.com/${Math.random().toString(36).slice(2)}`,
     title: 'Route article',
     contentMarkdown: 'Some content worth summarizing.\n\nSecond paragraph.',
     ...values,
   });
 }
 
-function row(id: number) {
-  return dbMock.mock.db!.select().from(articles).where(eq(articles.id, id)).get()!;
-}
+const row = (id: number) => getTestArticle(dbMock.mock.db!, id);
 
 describe('POST /api/articles/[id]/enrich', () => {
   beforeEach(() => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-test-dummy-key');
+    vi.stubEnv('ENRICH_BACKGROUND_DISABLED', '');
     dbMock.setup();
     clearSettingsCache();
     resetClient();
     claudeCalls = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    releaseClaude();
+    await drainEnrichQueue();
     vi.unstubAllEnvs();
+  });
+
+  it('pulls a queued article out of the live queue and enriches it once (enrichNow)', async () => {
+    holdClaude(countCall);
+    const [a, b, c] = [seed(), seed(), seed()];
+    onArticlesIngested([a.id, b.id, c.id]);
+    await tick();
+    expect(row(c.id).enrichStatus).toBe('queued');
+
+    const pending = req(c.id);
+    await tick();
+    expect(enrichQueueStats()).toEqual({ waiting: 0, running: 2 });
+    expect(row(c.id).enrichStatus).toBe('running');
+
+    releaseClaude();
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect((await res.json()).article.enrichStatus).toBe('done');
+    await drainEnrichQueue();
+    expect(claudeCalls).toBe(3);
   });
 
   it('enriches the article and returns the view with cached: false (empty body accepted)', async () => {

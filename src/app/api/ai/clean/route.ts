@@ -12,6 +12,7 @@ import { processPdfWithMistral, MAX_PDF_PAGES } from '@/lib/pdf-processor';
 import { recordPageBasedUsage } from '@/lib/ai-usage';
 import { getConfig } from '@/lib/settings';
 import { requireAnthropicApiKey } from '@/lib/ai';
+import { onArticlesIngested, resetEnrichmentForReingest } from '@/lib/enrichment';
 import {
   CHUNK_THRESHOLD,
   runChunkedReformat,
@@ -102,6 +103,10 @@ export const POST = withRoute('POST /api/ai/clean', async (req: NextRequest) => 
     });
 
     logger.info({ event: 'ai_pdf_cleaned', articleId }, 'PDF article cleaned with Mistral OCR');
+
+    // The OCR filled content that was empty at import: re-enter the enrichment hook
+    // (docs/modules/article-enrichment.md §7, cases 2 and 3).
+    if (resetEnrichmentForReingest(articleId)) onArticlesIngested([articleId]);
 
     return NextResponse.json({ contentHtml: result.html, contentMarkdown: result.markdown });
   }

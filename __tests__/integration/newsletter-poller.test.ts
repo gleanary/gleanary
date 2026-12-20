@@ -54,6 +54,12 @@ vi.mock('mailparser', () => ({
   simpleParser: (...args: unknown[]) => mockSimpleParser(...args),
 }));
 
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
 import { eq } from 'drizzle-orm';
 import { createTestDb } from './setup';
 import { db } from '@/db';
@@ -152,6 +158,72 @@ describe('newsletter-poller', () => {
       .from(articles)
       .all();
     expect(savedArticles[0]!.status).toBe('inbox');
+  });
+
+  describe('enrichment hook', () => {
+    function approveSender() {
+      (db as ReturnType<typeof createTestDb>['db'])
+        .insert(sources)
+        .values({
+          type: 'newsletter',
+          name: 'Ben Thompson',
+          senderAddress: 'ben@stratechery.com',
+          isBlocked: false,
+        })
+        .run();
+    }
+
+    function savedIds() {
+      return (db as ReturnType<typeof createTestDb>['db'])
+        .select({ id: articles.id })
+        .from(articles)
+        .all()
+        .map((r) => r.id);
+    }
+
+    it('is called once per poll with the inbox articles of approved senders', async () => {
+      approveSender();
+      mockSearch.mockResolvedValue([1, 2]);
+      mockSimpleParser
+        .mockResolvedValueOnce(validNewsletterEmail)
+        .mockResolvedValueOnce({ ...validNewsletterEmail, messageId: '<second@mail.example.com>' });
+
+      await pollNewsletters();
+
+      expect(savedIds()).toHaveLength(2);
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith(savedIds());
+    });
+
+    it('skips pending_review articles of unknown senders', async () => {
+      mockSimpleParser.mockResolvedValue(validNewsletterEmail);
+      await pollNewsletters();
+      expect(savedIds()).toHaveLength(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith([]);
+    });
+
+    it('still passes the ids inserted before the IMAP connection was lost', async () => {
+      approveSender();
+      mockSearch.mockResolvedValue([1, 2, 3]);
+      mockSimpleParser.mockResolvedValue(validNewsletterEmail);
+      mockFetchOne
+        .mockResolvedValueOnce({ uid: 1, source: Buffer.from('raw'), size: 100 })
+        .mockRejectedValueOnce(Object.assign(new Error('gone'), { code: 'EConnectionClosed' }));
+
+      await pollNewsletters();
+
+      expect(savedIds()).toHaveLength(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith(savedIds());
+    });
+
+    it('is called with no ids when the connection fails', async () => {
+      mockConnect.mockRejectedValue(new Error('ECONNREFUSED'));
+      await pollNewsletters();
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith([]);
+    });
   });
 
   it('skips emails from blocked senders', async () => {

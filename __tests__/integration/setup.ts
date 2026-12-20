@@ -48,21 +48,54 @@ export function webSaveSourceId(db: TestDb): number {
 }
 
 /**
- * Inserts one article for a test. `sourceId` defaults to the `web_save` singleton,
- * since `articles.source_id` is NOT NULL.
+ * Inserts one article for a test. `sourceId` defaults to the `web_save` singleton, since
+ * `articles.source_id` is NOT NULL; `url` defaults to a unique `https://example.com/…`, since
+ * it has a unique index.
  * @param db - Drizzle instance on a fully migrated test DB
- * @param values - Article columns; `sourceId` is optional
+ * @param values - Article columns; `sourceId` and `url` are optional
  * @returns The inserted article row
  */
 export function insertTestArticle(
   db: TestDb,
-  values: Omit<SQLiteInsertValue<typeof schema.articles>, 'sourceId'> & { sourceId?: number },
+  values: Omit<SQLiteInsertValue<typeof schema.articles>, 'sourceId' | 'url'> & {
+    sourceId?: number;
+    url?: string;
+  },
 ): Article {
   return db
     .insert(schema.articles)
-    .values({ ...values, sourceId: values.sourceId ?? webSaveSourceId(db) })
+    .values({
+      ...values,
+      sourceId: values.sourceId ?? webSaveSourceId(db),
+      url: values.url ?? `https://example.com/${Math.random().toString(36).slice(2)}`,
+    })
     .returning()
     .get()!;
+}
+
+/**
+ * Reads one article back by id.
+ * @param db - Drizzle instance on the test DB
+ * @param id - Article id
+ * @returns The row (throws when missing)
+ */
+export function getTestArticle(db: TestDb, id: number): Article {
+  const row = db.select().from(schema.articles).where(eq(schema.articles.id, id)).get();
+  if (!row) throw new Error(`getTestArticle: no article ${id}`);
+  return row;
+}
+
+/**
+ * Inserts one source for a test (e.g. an RSS feed, so an article can take a non-default policy).
+ * @param db - Drizzle instance on the test DB
+ * @param values - Source columns
+ * @returns The new source id
+ */
+export function insertTestSource(
+  db: TestDb,
+  values: SQLiteInsertValue<typeof schema.sources>,
+): number {
+  return db.insert(schema.sources).values(values).returning({ id: schema.sources.id }).get()!.id;
 }
 
 /**
