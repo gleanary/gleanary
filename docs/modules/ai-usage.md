@@ -242,8 +242,8 @@ Every existing call site passes a `TrackingContext`. Examples:
 
 | Feature site               | `feature`                | Resource                                     | Notes                                                                                                |
 | -------------------------- | ------------------------ | -------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `summarizeArticle(id)`     | `summarize`              | `{ type: 'article', id }`                    |                                                                                                      |
-| `autoTagArticle(id)`       | `tag`                    | `{ type: 'article', id }`                    |                                                                                                      |
+| (removed summarize route)  | `summarize`              | `{ type: 'article', id }`                    | Historical rows only: superseded by `article_enrich` (enrichment Session 6)                          |
+| (removed tag route)        | `tag`                    | `{ type: 'article', id }`                    | Historical rows only: superseded by `article_enrich` (enrichment Session 6)                          |
 | `explainHighlight(id)`     | `explain`                | `{ type: 'highlight', id }`                  |                                                                                                      |
 | `generateArticleIndex(id)` | `ai_index`               | `{ type: 'article', id }`                    |                                                                                                      |
 | `cleanArticleHtml(id)`     | `ai_clean`               | `{ type: 'article', id }`                    |                                                                                                      |

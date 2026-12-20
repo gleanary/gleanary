@@ -14,8 +14,6 @@ import type {
 } from '@/types';
 import type { TrackingContext, UsageData } from '@/lib/ai-usage';
 
-import { normalizeTagName } from '@/lib/enrichment-core';
-
 /** Maximum content length sent to Claude (chars). ~100K chars ≈ ~25K tokens. */
 export const MAX_CONTENT_LENGTH = 100_000;
 
@@ -24,14 +22,6 @@ export const MAX_CONTENT_LENGTH = 100_000;
 export const MAX_REFORMAT_LENGTH = 50_000;
 
 // --- System Prompts ---
-
-/** System prompt for article summarization */
-export const SUMMARIZE_PROMPT =
-  'You are a reading assistant. Summarize the following article in 2-3 concise sentences. Focus on the key points and main argument. Return only the summary text, no prefixes or labels.';
-
-/** System prompt for auto-tagging articles */
-export const AUTO_TAG_PROMPT =
-  'You are a librarian. Given an article and a list of existing tags, suggest 2-5 tags that categorize this article. Prefer existing tags when they fit. For new tags, use lowercase kebab-case. Return ONLY a JSON array of tag name strings, e.g. ["tag-one", "tag-two"]. No other text.';
 
 /** System prompt for explaining a highlighted passage */
 export const EXPLAIN_PROMPT =
@@ -184,41 +174,6 @@ export function truncateContent(content: string, limit = MAX_CONTENT_LENGTH): st
   if (content.length <= limit) return content;
   const suffix = '\n\n[Content truncated]';
   return content.slice(0, limit - suffix.length) + suffix;
-}
-
-/**
- * Parses Claude's tag suggestion response into a clean array of lowercase tag names.
- * Handles JSON embedded in surrounding text, deduplicates, and filters invalid entries.
- * @param response - Raw text response from Claude
- * @returns Array of cleaned, deduplicated tag name strings
- */
-export function parseTagsResponse(response: string): string[] {
-  if (!response) return [];
-
-  // Extract JSON array from response (may be surrounded by text)
-  const match = response.match(/\[[\s\S]*?\]/);
-  if (!match) return [];
-
-  try {
-    const parsed: unknown = JSON.parse(match[0]);
-    if (!Array.isArray(parsed)) return [];
-
-    const seen = new Set<string>();
-    const result: string[] = [];
-
-    for (const item of parsed) {
-      if (typeof item !== 'string') continue;
-      const cleaned = normalizeTagName(item);
-      if (!cleaned) continue;
-      if (seen.has(cleaned)) continue;
-      seen.add(cleaned);
-      result.push(cleaned);
-    }
-
-    return result;
-  } catch {
-    return [];
-  }
 }
 
 /** Valid thesis-highlight role values (inline to avoid circular imports with types) */

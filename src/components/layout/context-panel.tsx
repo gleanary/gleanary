@@ -219,7 +219,8 @@ function ContextPanelSheet() {
 
 /**
  * Renders a page's tabs: a tab bar only when there is more than one tab, then the active
- * tab's sections in order, each under a small uppercase label.
+ * tab's sections in order, each under a small uppercase label with its optional action at
+ * the right.
  * @param props.tabs - The page's tabs
  * @returns The tab content
  */
@@ -252,9 +253,12 @@ export function ContextPanelTabs({ tabs }: { tabs: ContextPanelTab[] }) {
       )}
       {active.sections.map((section) => (
         <section key={section.id} className="flex flex-col gap-2">
-          <h3 className="text-sidebar-foreground/50 text-xs font-semibold tracking-wider uppercase">
-            {section.label}
-          </h3>
+          <div className="flex min-h-6 items-center justify-between gap-2">
+            <h3 className="text-sidebar-foreground/50 text-xs font-semibold tracking-wider uppercase">
+              {section.label}
+            </h3>
+            {section.action}
+          </div>
           {section.content}
         </section>
       ))}

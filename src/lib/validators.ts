@@ -23,7 +23,7 @@ import {
   DRAFT_MODEL_IDS,
   ENRICH_MODEL_IDS,
 } from '@/lib/models';
-import { MODEL_PRICING } from '@/lib/pricing';
+import { MODEL_PRICING, normalizeModelId } from '@/lib/pricing';
 import type { RouteContext } from '@/types';
 import { ENCRYPTED_KEYS } from '@/lib/settings-schema';
 
@@ -337,22 +337,16 @@ export const searchSchema = z.object({
 
 // --- AI Features ---
 
-/** Validates request body containing a single articleId (used by summarize and auto-tag) */
+/** Validates request body containing a single articleId (used by clean and revert) */
 export const articleIdBodySchema = z.object({
   articleId: z.number().int().positive(),
 });
-
-/** Validates POST /api/ai/summarize request body */
-export const summarizeSchema = articleIdBodySchema;
 
 /** Validates POST /api/ai/clean request body */
 export const cleanArticleSchema = articleIdBodySchema;
 
 /** Validates POST /api/ai/revert request body */
 export const revertArticleSchema = articleIdBodySchema;
-
-/** Validates POST /api/ai/tag request body */
-export const autoTagSchema = articleIdBodySchema;
 
 /** Validates POST /api/ai/index request body */
 export const indexSchema = z.object({
@@ -743,9 +737,9 @@ export const usageTopCallsQuerySchema = z.object({
 /** Model id enum derived from the MODEL_PRICING rate card (single source of truth) */
 const modelIdEnum = z.enum(Object.keys(MODEL_PRICING) as [string, ...string[]]);
 
-/** Validates GET /api/usage/estimate query params */
+/** Validates GET /api/usage/estimate query params; `model` may be a dated API id */
 export const usageEstimateQuerySchema = z.object({
-  model: modelIdEnum,
+  model: z.string().transform(normalizeModelId).pipe(modelIdEnum),
   maxInputTokens: z.coerce.number().int().min(0),
   minOutputTokens: z.coerce.number().int().min(0),
   maxOutputTokens: z.coerce.number().int().min(0),

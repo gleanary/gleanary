@@ -1,6 +1,6 @@
 # Module: Article Enrichment (auto summary, tags and concept index)
 
-**Status**: Sessions 4–5 done on the integration branch `feat/enrichment-s4-s6` (Session 4: ingestion hook at all 7 sites, live queue and `enrichNow`, `enrichment-scheduler.ts` with recovery and the auto sweep, `GET /api/ai/enrich/status`, migration 0026 status catch-up, `ENRICH_BACKGROUND_DISABLED`, `scheduleConceptIndex` removed; Session 5: `enrichment-batch.ts` with submit, poll, apply and expiry, the scheduler batch steps, the batch discount in `pricing.ts`, `POST /api/ai/enrich/backfill`, `POST /api/ai/index/backfill` removed). Sessions 1–3 are on `main`. Session 6 goes on the same branch, merged once it passes (§11 deploy hold).
+**Status**: Sessions 4–6 done on the integration branch `feat/enrichment-s4-s6`, ready to merge (Session 6: the context panel runs one enrich request per article view with the on-open trigger, markdown summaries, Regenerate and the truncation note; the Settings "Article enrichment" card with status line and backfill dialog; `POST /api/ai/summarize`, `POST /api/ai/tag` and `generateArticleAi` removed. Session 4: ingestion hook at all 7 sites, live queue and `enrichNow`, `enrichment-scheduler.ts` with recovery and the auto sweep, `GET /api/ai/enrich/status`, migration 0026 status catch-up, `ENRICH_BACKGROUND_DISABLED`, `scheduleConceptIndex` removed; Session 5: `enrichment-batch.ts` with submit, poll, apply and expiry, the scheduler batch steps, the batch discount in `pricing.ts`, `POST /api/ai/enrich/backfill`, `POST /api/ai/index/backfill` removed). Sessions 1–3 are on `main`. Session 6 goes on the same branch, merged once it passes (§11 deploy hold).
 **Spec date**: 2026-11-06, checked against `main` @ `87a2e80` (Sessions 1–3 merged, Dependabot batch of 2026-12-20; Session 4 readiness review applied 2026-11-10, Session 4 built 2026-12-20)
 **Schema tables**: `articles` (new enrichment columns, `source_id` NOT NULL), `sources` (`deleted_at`, new `web_save` type, singleton unique index), `ai_batches` (new), `settings` (new keys), `ai_usage` (new feature value)
 **Extends**: Module 7 (AI Features), Context Panel, Settings System, AI Usage
@@ -749,7 +749,7 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 - Backfill: `dryRun` returns the estimate with no batch created; scopes select the right rows; `pending_review` articles are excluded.
 - Settings (Session 3): `PATCH /api/settings` with an out-of-range number, an invalid language code or an unknown model id → 422; `''` for `enrich_model_<type>` is accepted.
 
-**E2E** (Playwright, mocked API): opening an unenriched RSS article shows "Generating…", then the structured summary and tags; Regenerate replaces them; the truncation note appears for a truncated fixture; opening a `pending_review` newsletter makes no enrich request.
+**E2E** (Playwright, mocked API): opening an unenriched RSS article shows "Generating…", then the structured summary and tags; Regenerate replaces them; the truncation note appears for a truncated fixture. The `pending_review` case is a component test only (`ArticleProvider`, mutation-checked): no API creates a `pending_review` article, only the newsletter poller does, so Playwright has no fixture for it.
 
 ---
 

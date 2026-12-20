@@ -1,8 +1,8 @@
 # Module: Context Panel
 
-**Status**: Done (Sessions 1–3: shell, desktop side sheet, place-keeping, mobile bottom sheet, widgets, Generate, header slimming)
-**Last verified against code**: 2026-11-02 (spec revision 3, checked against `main` @ `d59f809`)
-**Schema tables**: `articles`, `sources` (reads only — no schema change); `tags` is no longer written by `POST /api/ai/tag`
+**Status**: Done (Sessions 1–3: shell, desktop side sheet, place-keeping, mobile bottom sheet, widgets, Generate, header slimming; enrichment Session 6 replaced the per-kind Generate with the one enrich request, markdown summaries, Regenerate and the truncation note)
+**Last verified against code**: 2026-12-20 (spec revision 4, enrichment Session 6 on `feat/enrichment-s4-s6`)
+**Schema tables**: `articles`, `sources` (reads only — no schema change)
 **Unimplemented sections**: none
 
 > **Session 2 decision (slot)**: one portal slot is enough. Switching between the side and bottom presentations remounts the portaled widgets, and that is accepted: crossing 768px already closes the panel (§5.1), so the widgets remount on reopen either way. The only state at risk is an in-flight Generate request, and §5.6 keeps it safe by owning the request in `ArticleProvider`, which is not remounted.
@@ -15,7 +15,7 @@ A right-hand panel that shows information about the thing the current page is ab
 
 v1 ships on the reader view only (`/reader/[id]`). It shows the article's descriptive metadata, AI summary and AI tags. The shell supports tabs and is built from widgets from day one, so v2 can add more without rewrites: cross-references, the article's own highlights, panels on thesis, draft and chat pages, and inline edit.
 
-**What it fixes**: `aiSummary` and `aiTags` are stored by `POST /api/ai/summarize` and `POST /api/ai/tag`, but **no UI displays or triggers them today**. The panel gives that data its first home.
+**What it fixes**: `aiSummary` and `aiTags` had no UI before the panel. Since enrichment Session 6 they are filled by `POST /api/articles/[id]/enrich` (one call for the summary, the tags and the concept index, docs/modules/article-enrichment.md), triggered when the reader opens an unenriched article, or by Generate, Retry and Regenerate in the panel.
 
 ---
 
@@ -47,39 +47,20 @@ None.
 
 ## 4. API contract
 
-No new routes. The Generate actions call existing endpoints. **`POST /api/ai/tag` changes** (see §4.1).
+No routes of its own. The panel's Generate, Retry and Regenerate actions and the on-open trigger call `POST /api/articles/[id]/enrich` (contract in docs/modules/article-enrichment.md §5), through `requestArticleEnrichment(articleId, { force })` in `src/lib/article-api.ts`, which maps the response's `article` object onto the article row (`aiTags` back to its JSON string).
 
-| Action           | Route                    | Body            | Response                                 |
-| ---------------- | ------------------------ | --------------- | ---------------------------------------- |
-| Generate summary | `POST /api/ai/summarize` | `{ articleId }` | `{ summary: string, cached: boolean }`   |
-| Generate tags    | `POST /api/ai/tag`       | `{ articleId }` | `{ tags: string[] }` (**changed**, §4.1) |
+| Action                   | Body               | Response                                                 |
+| ------------------------ | ------------------ | -------------------------------------------------------- |
+| On open, Generate, Retry | `{ force: false }` | `{ article: EnrichedArticleView, cached: boolean }`      |
+| Regenerate               | `{ force: true }`  | same; a failure keeps the previous summary (§7, case 17) |
 
-Both return **422** (`ValidationError`) when the article has no content to analyze, **404** for an unknown article, and **503** when the AI provider fails. The panel shows the error message inline under the section with a Retry button.
+The route returns **422** when the article has no content, **404** for an unknown article, **409** for a `pending_review` newsletter, **502** for an unusable model reply and **503** when the provider fails or no key is configured. The panel shows the error message inline with a Retry button (under the summary when one exists).
 
-### 4.1 `POST /api/ai/tag`: article tags stay out of the highlight tag list
+### 4.1 Article tags stay out of the highlight tag list
 
-**Decision**: article AI tags are a separate vocabulary from highlight tags. Today the route inserts any new suggested name into the `tags` table, which feeds the highlight tag picker (`highlight_tags`). That stops.
+Article AI tags are a separate vocabulary from highlight tags: enrichment reads the 200 most frequent names of other articles' `ai_tags` as its "existing tags" hint (`getArticleTagVocabulary`, `src/lib/db-helpers.ts`), normalizes suggestions to the existing spelling, and writes `articles.ai_tags` only. **No insert into, and no read from, the `tags` table.** Tags an earlier version of `POST /api/ai/tag` inserted into `tags` stay where they are (migration `0023` removed the unlinked ones).
 
-**New behavior**
-
-1. Validate the input (unchanged) and load the article (404 if missing).
-2. **Vocabulary hint**: the distinct tag names already present in other articles' `ai_tags` (JSON arrays, parsed with `parseAiTags`, trimmed, de-duplicated case-insensitively). Only the `ai_tags` column is selected, never whole rows. The vocabulary is capped at the **200 most frequent** names so the prompt doesn't grow with the library. These are sent to the model as "Existing tags", replacing the highlight `tags` table. This keeps article tags consistent with each other without touching highlight tags.
-3. Call the model with `AUTO_TAG_PROMPT` (unchanged), and parse the reply with `parseTagsResponse` (unchanged).
-4. **Normalize** each suggestion to the existing spelling when it case-insensitively matches a name from step 2. Suggestions are already trimmed, lower-cased and de-duplicated by `parseTagsResponse`, so "testing" and "Testing" end up as one "Testing".
-5. Write `articles.ai_tags = JSON.stringify(names)`. **No insert into, and no read from, the `tags` table.**
-6. Respond `200 { tags: string[] }`. The `created` field and the `{id, name, color}` objects are removed. This is a breaking change with no aliases. Nothing in the UI calls the route today, so only tests and docs are affected.
-
-**Existing data**: tags this route already inserted into `tags` stay where they are. They can't be told apart from tags you created on highlights, so no clean-up migration. Delete any you don't want from the highlight library.
-
-**Files touched**
-
-- `src/app/api/ai/tag/route.ts`
-- `src/types/index.ts`: `AutoTagResponse`
-- `__tests__/integration/ai.test.ts`:
-  - Replace "reuses existing tags when matching" with "reuses existing article tag spellings".
-  - Add "does not insert into the tags table".
-  - Drop the `created` assertions.
-- `docs/modules/ai-features.md`: update the `POST /api/ai/tag` response and behavior section.
+The former `POST /api/ai/summarize` and `POST /api/ai/tag` routes, their validators, response types and prompts were removed in enrichment Session 6.
 
 ---
 
@@ -167,9 +148,10 @@ interface FieldProps {
   value: ReactNode | null; // null/'' → em-dash
 }
 
-// Multi-line plain text — AI summary
+// Multi-line text — AI summary (markdown)
 interface TextBlockProps {
   value: string | null;
+  variant?: 'text' | 'markdown'; // default 'text'
   emptyState?: ReactNode; // rendered when value is null/empty
 }
 
@@ -182,26 +164,25 @@ interface TagListProps {
 
 As built: `<Field>` renders a `dt`/`dd` row (`data-testid="panel-field"`) inside the About section's `<dl>`; `<TextBlock>` has `data-testid="panel-text-block"`.
 
-`<TextBlock>` renders **plain text** through React (auto-escaped), with `whitespace-pre-line`. `SUMMARIZE_PROMPT` asks for plain sentences, so v1 needs no HTML path. **Rule**: if summaries are ever rendered as markdown or HTML, they must go through `renderMarkdown()` → `sanitizeArticleHtml()` (DOMPurify) before `dangerouslySetInnerHTML`. Never inject raw model output as HTML.
+`<TextBlock variant="text">` renders plain text through React (auto-escaped), with `whitespace-pre-line`. `<TextBlock variant="markdown">` (the enrichment summary, which is structured markdown) renders through `renderMarkdown()` → `sanitizeArticleHtml()` (DOMPurify) before `dangerouslySetInnerHTML`, styled with the app's `.chat-content` markdown typography. **Rule**: never inject raw model output as HTML (docs/modules/article-enrichment.md §8). Tags render as React text.
 
 ### 5.6 `<GenerateAction>` (`src/components/context-panel/generate-action.tsx`)
 
-The empty state for the summary and tags sections.
+The empty state for the summary and tags sections. Both read the article's **one** enrich request (there is no per-section request since enrichment Session 6).
 
-- Idle: a short muted hint and a "Generate" `Button` (`variant="outline" size="sm"`, `Sparkles` icon).
-- Pending: button disabled with a spinner and the label "Generating…". Navigating away during the request leaves the server work running; the result is cached on the article.
-- **The request outlives the widget.** The panel widgets can remount (the presentation switches at 768px, see the header note), so the request must not be tied to the widget's lifetime: it is not aborted on unmount, and its state lives above the widgets.
-- **Ownership: `ArticleProvider`.** The per-kind request state (`generateRequests`: pending, or error with its message) and `generate(kind)` live in `ArticleProvider` and are exposed through `useArticleGenerate()`, a separate context from `useArticle()` so a pending request re-renders only the Generate widgets (both context values are memoised); the request itself is `generateArticleAi(kind, articleId)` in `src/lib/article-api.ts`. Why the provider:
+- Idle: a short muted hint (`hint` prop) and a "Generate" `Button` (`variant="outline" size="sm"`, `Sparkles` icon).
+- Pending: "Generating…" with a spinner (`role="status"`, no button). Navigating away during the request leaves the server work running; the result is stored on the article.
+- Error: the message inline in `text-destructive` (`role="alert"`) with a Retry button.
+- Unavailable: if no Anthropic key is configured (`!getConfig('anthropic_api_key')`, passed from the server page to `ArticleProvider` as `aiAvailable` and read from `useArticleEnrich()`), the hint "Add an Anthropic API key in Settings to generate" linking to `/settings`. No button.
+- **The request outlives the widget.** The panel widgets can remount (the presentation switches at 768px, see the header note), so the request is not tied to the widget's lifetime: it is not aborted on unmount, and its state lives above the widgets.
+- **Ownership: `ArticleProvider`.** `enrichRequest` (`EnrichRequest`: pending, or error with its message; null when idle) and `enrich({ force })` live in `ArticleProvider` and are exposed through `useArticleEnrich()`, a separate context from `useArticle()` so a pending request re-renders only its consumers (both context values are memoised); the request itself is `requestArticleEnrichment(articleId, { force })` in `src/lib/article-api.ts`. A synchronous ref guard drops a second call while one is pending (Regenerate is disabled then too). Why the provider:
   - It is the one owner whose lifetime matches the request's: it is never remounted while you stay on the article (the portaled widgets are), so a remounted widget still shows the spinner and no second request is sent.
   - It remounts per article: the App Router remounts the `[id]` segment, and the reader page also keys its outermost provider (`ArticleStatusProvider`, which wraps `ArticleProvider`) by `article.id` so the guarantee is explicit. A result that settles after you navigate away reaches an unmounted provider and is dropped, so no `articleId` check is needed, and the next visit starts idle with no stale error.
-  - Trade-off: leaving an article while its request runs drops the request's state. Coming back shows Generate again (the server still saves the result, which appears on reload, and the summarize route returns the stored summary on a second click).
-  - Results apply through the provider's own state (`updateArticle`), so the article and the request state change together in one render.
+  - Trade-off: leaving an article while its request runs drops the request's state. Coming back shows Generate again (the server still saves the result, which appears on reload, and the route returns the stored result on a second click).
+  - Results apply through the provider's own state (`updateArticle`), so the article (summary, tags, `enrichStatus`, `enrichedAt`, `enrichTruncated`) and the request state change together in one render.
   - The request closure captures only the article id, not the article, so a request left running after navigation does not keep the previous article's content in memory.
-  - A failed `fetch` (offline, server restart) and an empty tag suggestion both end in the inline error, so the spinner always stops.
-  - An earlier version kept requests in a module-scope store keyed by article, with an optional `articleId` guard on `updateArticle`. It was replaced: two owners with different lifetimes needed a guard on the shared context API that every async caller had to remember, and errors needed manual clearing.
-- Success: the parent updates the article through `ArticleContext.updateArticle({ aiSummary })` / `({ aiTags })`. The section re-renders with the content. No full page refresh.
-- Error: the error message inline in `text-destructive` with a Retry button.
-- Unavailable: if no Anthropic key is configured (`!getConfig('anthropic_api_key')`, passed from the server page as `aiAvailable`), show the hint "Add an Anthropic API key in Settings to generate" linking to `/settings`. No button.
+  - A failed `fetch` (offline, server restart) and an unexpected response shape both end in the inline error, so the spinner always stops.
+- **Auto-trigger on mount** (docs/modules/article-enrichment.md §2.5, lazy path): when the provider mounts with `aiAvailable`, `enrichStatus` in `none`, `queued` or `batched`, and `status !== 'pending_review'`, it calls `enrich()` once. A ref guards it, so a re-render or Strict Mode's double effect never sends a second request; `failed` is not retried automatically (the panel shows Retry).
 
 ---
 
@@ -221,11 +202,14 @@ The empty state for the summary and tags sections.
      - Web and newsletter articles: `"{wordCount} words · {readingTime(wordCount)}"`
      - PDFs (`pageCount` set): `readingTime(wordCount, pageCount)` → `"42 pages"`
      - `readingTime()` already exists in `src/lib/text-utils.ts` (238 WPM, `max(1, round(words/238))`). Reuse it. Don't recompute.
-2. **Summary**: `<TextBlock value={article.aiSummary} emptyState={<GenerateAction kind="summary" />} />`
-3. **Tags**: `<TagList tags={parseAiTags(article.aiTags)} emptyState={<GenerateAction kind="tags" />} />`
-   - `parseAiTags(raw: string | null, onInvalid?: () => void): string[]` lives in `src/lib/text-utils.ts`. It does `JSON.parse` in a try/catch, checks for an array of strings (no zod, to keep it out of client bundles), and returns `[]` on malformed input. It does not import the logger: text-utils is also bundled for the client, where pino doesn't belong. Server callers (the tag route) pass `onInvalid` to log a warning.
+2. **Summary**: `<TextBlock variant="markdown" value={article.aiSummary} emptyState={<GenerateAction hint="No summary yet." />} />`, with:
+   - a **Regenerate** icon button (`RefreshCw`, `aria-label="Regenerate summary and tags"`) as the section's `action`, shown when `aiAvailable`, disabled while pending; it calls `enrich({ force: true })`;
+   - the muted note "Summary covers the first part of this document only." (`data-testid="enrich-truncated-note"`) under the summary when `article.enrichTruncated`;
+   - the request's error under the summary when a Regenerate failed (the summary is kept, article-enrichment.md §7 case 17).
+3. **Tags**: `<TagList tags={parseAiTags(article.aiTags)} emptyState={<GenerateAction hint="No tags yet." />} />`. No Generate of its own: its empty state mirrors the summary's, from the same request.
+   - `parseAiTags(raw: string | null, onInvalid?: () => void): string[]` lives in `src/lib/text-utils.ts`. It does `JSON.parse` in a try/catch, checks for an array of strings (no zod, to keep it out of client bundles), and returns `[]` on malformed input. It does not import the logger: text-utils is also bundled for the client, where pino doesn't belong. Server callers pass `onInvalid` to log a warning.
 
-**Data plumbing**: `ReaderPage` already loads `source`. It passes `sourceName` and `aiAvailable` down. `ArticleContext` already holds the full article row (including `aiSummary`, `aiTags`, `savedAt`, `readAt`), so no new query is needed.
+**Data plumbing**: `ReaderPage` already loads `source`. It passes `sourceName` to the panel and `aiAvailable` to `ArticleProvider`, which exposes it through `useArticleEnrich()` next to the auto-trigger it gates. `ArticleContext` already holds the full article row (including `aiSummary`, `aiTags`, `enrichStatus`, `enrichTruncated`, `savedAt`, `readAt`), so no new query is needed. A section may carry an `action` node, rendered at the right of its label by `ContextPanelTabs`.
 
 **Header change**: `ArticleHeader` renders the H1 only. Remove the `article-byline` and `article-meta` blocks. Update the E2E assertions in `e2e/save-and-read.spec.ts` and `e2e/pdf-import.spec.ts` to open the panel and assert on the panel fields instead.
 
@@ -290,9 +274,10 @@ Both are covered in Session 1. The panel itself is the same in every view.
 
 - **Null metadata**: `<Field>` renders the label with an em-dash. "Read" and "Source" are skipped rather than dashed when they don't apply.
 - **Malformed `aiTags`**: `parseAiTags` returns `[]`. The Tags section shows its Generate empty state.
-- **Article with no extractable content** (e.g. a scanned PDF before OCR): Generate returns 422. Show the message inline with a Retry button.
-- **Double-click on Generate**: disable the button while the request is pending. The summarize route is idempotent anyway (it returns the cached value).
-- **Navigating between articles with the panel open (desktop)**: it stays open, and the new page's `setContent` replaces the tabs. Pending Generate requests from the previous article must not write into the new article's context: the previous article's `ArticleProvider` has unmounted, so their results are dropped (§5.6).
+- **Article with no extractable content** (e.g. a scanned PDF before OCR): the enrich route returns 422. Show the message inline with a Retry button.
+- **Double-click on Generate or Regenerate**: the pending state replaces the button (Generate) or disables it (Regenerate), and a synchronous ref guard in the provider drops a second call anyway. The route deduplicates concurrent runs for one article too.
+- **Newsletter waiting for sender approval** (`pending_review`): the reader can show it, but the provider never auto-triggers and the route would answer 409; the panel shows Generate, whose error is then shown inline.
+- **Navigating between articles with the panel open (desktop)**: it stays open, and the new page's `setContent` replaces the tabs. A pending enrich request from the previous article must not write into the new article's context: the previous article's `ArticleProvider` has unmounted, so its result is dropped (§5.6).
 - **Viewport crosses `md` while open**: the panel closes (§5.1).
 - **Mutual exclusion and reload**: after a reload, the right panel starts closed (in-memory) and the left sidebar comes back from localStorage. If the right panel was open before the reload, the sidebar was persisted closed, so the user sees neither panel. That is expected.
 - **Mobile**: the sheet is modal, so the left sidebar can't be opened while it is up. Opening the sheet while the mobile sidebar overlay is open closes the sidebar first.
@@ -357,8 +342,8 @@ Three `module-build` sessions, all Sonnet.
 - `src/components/context-panel/field.tsx`, `text-block.tsx`, `tag-list.tsx`, `generate-action.tsx`
 - `src/components/reader/reader-context-panel.tsx`
 - `src/lib/text-utils.ts`: `parseAiTags`
-- `src/app/reader/[id]/page.tsx`: pass `sourceName` and `aiAvailable`
-- `src/app/api/ai/tag/route.ts`, `src/types/index.ts`, `__tests__/integration/ai.test.ts`: the §4.1 route change (write the integration tests first)
+- `src/app/reader/[id]/page.tsx`: pass `sourceName` to the panel and `aiAvailable` to the provider
+- the tag route, `src/types/index.ts`, `__tests__/integration/ai.test.ts`: the §4.1 route change (write the integration tests first; the route itself was removed by enrichment Session 6)
 - `src/components/reader/article-header.tsx`: H1 only
 
 **Tests**
@@ -377,7 +362,7 @@ Three `module-build` sessions, all Sonnet.
 - `CHANGELOG.md`
 - `CLAUDE.md` Module Registry: add row 22, Context Panel. Also fix the stale "Sidebar collapses to icon while reading" line: the sidebar is either 280px or hidden.
 - `docs/modules/reader-view.md`: the header now carries the H1 only.
-- `docs/modules/ai-features.md`: `POST /api/ai/tag` response and behavior (§4.1).
+- `docs/modules/ai-features.md`: the tag route's response and behavior (§4.1; since removed).
 
 ---
 

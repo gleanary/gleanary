@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Article, AutoTagResponse, GenerateKind, Highlight, SummarizeResponse } from '@/types';
+import { ENRICH_STATUSES, type Article, type EnrichArticleResponse, type Highlight } from '@/types';
 
 /** Result of attempting to upload a PDF file */
 export interface UploadPdfResult {
@@ -181,68 +181,44 @@ export async function updateHighlight(
   return json.highlight;
 }
 
-interface GenerateConfig {
-  endpoint: string;
-  /** The article update for a successful response, or null when it carries nothing. */
-  toUpdate: (data: unknown) => Partial<Article> | null;
-  emptyError: string;
-}
-
-const summaryResponseSchema: z.ZodType<Pick<SummarizeResponse, 'summary'>> = z.object({
-  summary: z.string(),
+const enrichResponseSchema: z.ZodType<EnrichArticleResponse> = z.object({
+  article: z.object({
+    id: z.number(),
+    aiSummary: z.string().nullable(),
+    aiTags: z.array(z.string()),
+    enrichStatus: z.enum(ENRICH_STATUSES),
+    enrichedAt: z.string().nullable(),
+    enrichTruncated: z.boolean(),
+  }),
+  cached: z.boolean(),
 });
-const tagsResponseSchema: z.ZodType<AutoTagResponse> = z.object({ tags: z.array(z.string()) });
-
-/** Parses a 200 response body, throwing when it has another shape (e.g. a server mid-deploy). */
-function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
-  const parsed = schema.safeParse(data);
-  if (!parsed.success) throw new Error('Unexpected response from server');
-  return parsed.data;
-}
-
-const GENERATE_CONFIG: Record<GenerateKind, GenerateConfig> = {
-  summary: {
-    endpoint: '/api/ai/summarize',
-    toUpdate: (data) => {
-      const { summary } = parseResponse(summaryResponseSchema, data);
-      return summary ? { aiSummary: summary } : null;
-    },
-    emptyError: 'No summary was generated',
-  },
-  tags: {
-    endpoint: '/api/ai/tag',
-    toUpdate: (data) => {
-      const { tags } = parseResponse(tagsResponseSchema, data);
-      return tags.length ? { aiTags: JSON.stringify(tags) } : null;
-    },
-    emptyError: 'No tags were suggested for this article',
-  },
-};
 
 /**
- * Generates an article's AI summary or tags. The server also stores the result on the
- * article, so the request is safe to leave running after the caller goes away.
- * @param kind - Which AI field to generate
- * @param articleId - The article to generate it for
- * @returns The article update to apply (`aiSummary`, or `aiTags` as a JSON array string)
- * @throws Error with the API message on a non-OK response or a network failure, when the
- *   response has an unexpected shape, or when it carries nothing to apply
+ * Enriches an article now through `POST /api/articles/[id]/enrich` (summary, tags and
+ * concept index in one call). The server stores the result on the article, so the request
+ * is safe to leave running after the caller goes away. See
+ * docs/modules/article-enrichment.md §5.
+ * @param articleId - The article to enrich
+ * @param options.force - Regenerate even if the article is already enriched
+ * @returns The article update to apply (`aiTags` as the JSON array string the row stores)
+ * @throws Error with the API message on a non-OK response or a network failure, or when the
+ *   response has an unexpected shape (e.g. a server mid-deploy)
  */
-export async function generateArticleAi(
-  kind: GenerateKind,
+export async function requestArticleEnrichment(
   articleId: number,
+  options: { force?: boolean } = {},
 ): Promise<Partial<Article>> {
-  const config = GENERATE_CONFIG[kind];
-  const res = await fetch(config.endpoint, {
+  const res = await fetch(`/api/articles/${articleId}/enrich`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ articleId }),
+    body: JSON.stringify({ force: options.force ?? false }),
   });
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     throw new Error((data as { error?: string } | null)?.error || `Failed (${res.status})`);
   }
-  const update = config.toUpdate(data);
-  if (!update) throw new Error(config.emptyError);
-  return update;
+  const parsed = enrichResponseSchema.safeParse(data);
+  if (!parsed.success) throw new Error('Unexpected response from server');
+  const { aiSummary, aiTags, enrichStatus, enrichedAt, enrichTruncated } = parsed.data.article;
+  return { aiSummary, aiTags: JSON.stringify(aiTags), enrichStatus, enrichedAt, enrichTruncated };
 }

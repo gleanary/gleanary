@@ -12,11 +12,12 @@ import { PasswordConfirmDialog } from '@/components/settings/password-confirm-di
 import { SettingsSidebar, type SettingsSection } from '@/components/settings/settings-sidebar';
 import { VoiceSection } from '@/components/settings/voice-section';
 import { UsageSection } from '@/components/settings/usage-section';
+import { EnrichmentSection } from '@/components/settings/enrichment-section';
 import { parseDbTimestamp } from '@/lib/text-utils';
 import type { AuditLogEntry, AppearanceMode } from '@/types';
 import type { ReadwiseImportProgress, ReadwiseImportStats } from '@/lib/readwise-import';
 
-interface SettingEntry {
+export interface SettingEntry {
   value: string | null;
   isEncrypted: boolean;
   section: string;
@@ -488,6 +489,11 @@ export function SettingsPage() {
       ),
     },
     {
+      id: 'enrichment',
+      title: 'Article enrichment',
+      content: <EnrichmentSection settings={settings} onChange={handleNonSecretChange} />,
+    },
+    {
       id: 'readwise',
       title: 'Readwise Import',
       content: (() => {
@@ -881,7 +887,7 @@ export function SettingsPage() {
 
   // Account only appears when auth is actually active (hidden for AUTH_DISABLED/VPN setups)
   const generalSectionIds = ['appearance', 'reading', ...(authActive ? ['account'] : [])];
-  const integrationSectionIds = ['ai', 'readwise', 'feeds', 'newsletter'];
+  const integrationSectionIds = ['ai', 'enrichment', 'readwise', 'feeds', 'newsletter'];
 
   const visibleSections = sections.filter((s) => {
     if (activeSection === 'general') return generalSectionIds.includes(s.id);

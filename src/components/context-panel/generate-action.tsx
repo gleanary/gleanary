@@ -3,40 +3,24 @@
 import Link from 'next/link';
 import { Loader2, RotateCcw, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useArticleGenerate } from '@/components/reader/article-context';
-import type { GenerateKind } from '@/types';
+import { useArticleEnrich } from '@/components/reader/article-context';
 
 interface GenerateActionProps {
-  kind: GenerateKind;
-  /** Whether an Anthropic API key is configured (resolved by the server page). */
-  aiAvailable: boolean;
+  /** Muted hint shown while idle (e.g. "No summary yet."). */
+  hint: string;
 }
 
-const EMPTY_HINTS: Record<GenerateKind, string> = {
-  summary: 'No summary yet.',
-  tags: 'No tags yet.',
-};
-
-const BUTTON = {
-  idle: { Icon: Sparkles, label: 'Generate' },
-  pending: { Icon: Loader2, label: 'Generating…' },
-  error: { Icon: RotateCcw, label: 'Retry' },
-} as const;
-
 /**
- * Empty state of the summary and tags sections: a hint and a Generate button that fills
- * the section through `ArticleContext` (no page refresh), reading its request state from
- * `useArticleGenerate()`. The request is owned by
- * `ArticleProvider`, so it survives this widget remounting. Pending disables
- * the button; an error shows inline with a Retry button. Without an Anthropic API key it
- * links to Settings instead.
- * @param props.kind - Which article field to generate
- * @param props.aiAvailable - Whether an Anthropic API key is configured
- * @returns The Generate empty state
+ * Empty state of the summary and tags sections, reading the article's one enrich request
+ * from `useArticleEnrich()` (docs/modules/article-enrichment.md §6.1). Pending shows
+ * "Generating…" with a spinner; an error shows inline with a Retry button; idle offers
+ * Generate. The request is owned by `ArticleProvider`, so it survives this widget
+ * remounting. Without an Anthropic API key it links to Settings instead.
+ * @param props.hint - Hint shown while idle
+ * @returns The empty state
  */
-export function GenerateAction({ kind, aiAvailable }: GenerateActionProps) {
-  const { generateRequests, generate } = useArticleGenerate();
-  const request = generateRequests[kind];
+export function GenerateAction({ hint }: GenerateActionProps) {
+  const { enrichRequest, enrich, aiAvailable } = useArticleEnrich();
 
   if (!aiAvailable) {
     return (
@@ -51,26 +35,28 @@ export function GenerateAction({ kind, aiAvailable }: GenerateActionProps) {
     );
   }
 
-  const status = request?.status ?? 'idle';
-  const { Icon, label } = BUTTON[status];
+  if (enrichRequest?.status === 'pending') {
+    return (
+      <p role="status" className="text-sidebar-foreground/60 flex items-center gap-2 text-sm">
+        <Loader2 className="animate-spin" size={14} aria-hidden="true" />
+        Generating…
+      </p>
+    );
+  }
 
+  const failed = enrichRequest?.status === 'error';
   return (
     <div className="flex flex-col items-start gap-2">
-      {request?.status === 'error' ? (
+      {failed ? (
         <p role="alert" className="text-destructive text-sm">
-          {request.message}
+          {enrichRequest.message}
         </p>
       ) : (
-        <p className="text-sidebar-foreground/60 text-sm">{EMPTY_HINTS[kind]}</p>
+        <p className="text-sidebar-foreground/60 text-sm">{hint}</p>
       )}
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={status === 'pending'}
-        onClick={() => generate(kind)}
-      >
-        <Icon className={status === 'pending' ? 'animate-spin' : undefined} />
-        {label}
+      <Button variant="outline" size="sm" onClick={() => enrich()}>
+        {failed ? <RotateCcw /> : <Sparkles />}
+        {failed ? 'Retry' : 'Generate'}
       </Button>
     </div>
   );

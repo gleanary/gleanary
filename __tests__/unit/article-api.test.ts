@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
-import { uploadPdf, parseArticleByUrl } from '@/lib/article-api';
+import { uploadPdf, parseArticleByUrl, requestArticleEnrichment } from '@/lib/article-api';
+import { enrichedArticleResponse } from '../mocks/enrich-fixtures';
 
 const mockFetch = vi.fn();
 
@@ -80,5 +81,62 @@ describe('parseArticleByUrl', () => {
     mockFetch.mockResolvedValue(mockResponse(409, {}));
     const result = await parseArticleByUrl('https://example.com/dup');
     expect(result).toEqual({ ok: false, duplicate: true, existingId: undefined });
+  });
+});
+
+describe('requestArticleEnrichment', () => {
+  const enriched = enrichedArticleResponse(42, '**Bottom line.** Short.', ['ai', 'Databases']);
+
+  it('posts to the enrich route and maps the response to an article update', async () => {
+    mockFetch.mockResolvedValue(mockResponse(200, enriched));
+
+    const update = await requestArticleEnrichment(42);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0]!;
+    expect(url).toBe('/api/articles/42/enrich');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({ force: false });
+    expect(update).toEqual({
+      aiSummary: '**Bottom line.** Short.',
+      aiTags: '["ai","Databases"]',
+      enrichStatus: 'done',
+      enrichedAt: '2026-12-20 10:00:00',
+      enrichTruncated: false,
+    });
+  });
+
+  it('sends force: true for a regenerate', async () => {
+    mockFetch.mockResolvedValue(mockResponse(200, enriched));
+
+    await requestArticleEnrichment(42, { force: true });
+
+    expect(JSON.parse(mockFetch.mock.calls[0]![1].body)).toEqual({ force: true });
+  });
+
+  it('throws the API error message on a non-OK response', async () => {
+    mockFetch.mockResolvedValue(
+      mockResponse(409, { error: 'Article is waiting for sender approval' }),
+    );
+
+    await expect(requestArticleEnrichment(42)).rejects.toThrow(
+      'Article is waiting for sender approval',
+    );
+  });
+
+  it('throws a generic message when the error body is not JSON', async () => {
+    mockFetch.mockResolvedValue({
+      status: 500,
+      ok: false,
+      json: () => Promise.reject(new Error('not json')),
+    } as unknown as Response);
+
+    await expect(requestArticleEnrichment(42)).rejects.toThrow('Failed (500)');
+  });
+
+  it('rejects a 200 with an unexpected shape instead of storing it', async () => {
+    mockFetch.mockResolvedValue(mockResponse(200, { summary: 'old route shape', cached: true }));
+
+    await expect(requestArticleEnrichment(42)).rejects.toThrow('Unexpected response from server');
   });
 });
