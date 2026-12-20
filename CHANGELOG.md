@@ -101,6 +101,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Stuck enrichment batches ask Anthropic first** (article enrichment, session 5 review): a batch still `in_progress` locally 48 hours after submit is now retrieved before it is failed, so results that are ready at Anthropic (kept 29 days) are applied instead of thrown away when polling did not run; it is failed only when Anthropic still reports it processing or cannot return it.
 - **Generate on a summarized article** (article enrichment, session 6 review): the panel's Generate and Retry force the run when the article is already `done` (a summary whose tags were all dropped); the route answered `cached` and nothing changed before.
 - **Enrichment on open** (article enrichment, session 6 review): the reader's on-open trigger is off under `ENRICH_BACKGROUND_DISABLED` (Playwright no longer sends an enrich request per opened fixture) and skips an article that already has a summary, such as one a backfill re-stamped `batched`; a failed live run on such an article restores `done` instead of marking it failed.
 - **Batch submit no longer fails an enriched article with no content** (article enrichment): the no-content branch of `submitBatch` wrote `failed` with the attempt cap to every listed article without the rules the batched stamp applies, so a `done` article whose content had become blank lost its enriched status, and an article a live run owns could be overwritten. It now skips `done` articles and those `queued` or `running`, as the live path's step 6 does.

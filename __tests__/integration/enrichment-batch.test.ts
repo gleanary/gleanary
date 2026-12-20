@@ -535,7 +535,48 @@ describe('enrichment batch path', () => {
       expect(row(second).enrichStatus).toBe('done');
     });
 
-    it('fails a batch stuck in_progress for more than 48 hours and resets its articles to none without an attempt', async () => {
+    it('applies a batch stuck in_progress locally whose results are ready at Anthropic, instead of failing it', async () => {
+      dbMock.mock
+        .db!.insert(aiBatches)
+        .values({
+          anthropicBatchId: 'msgbatch_late',
+          status: 'in_progress',
+          requestCount: 1,
+          submittedAt: '2026-01-01 00:00:00',
+        })
+        .run();
+      const id = seed({ enrichStatus: 'batched', enrichBatchId: 1 }).id;
+      endBatch(api.state, 'msgbatch_late', [succeededResult(id)]);
+
+      await pollBatches();
+
+      expect(batchRows()[0]).toMatchObject({ status: 'processed', succeededCount: 1 });
+      expect(row(id).enrichStatus).toBe('done');
+    });
+
+    it('fails a batch that Anthropic still reports in progress after 48 hours', async () => {
+      dbMock.mock
+        .db!.insert(aiBatches)
+        .values({
+          anthropicBatchId: 'msgbatch_late',
+          status: 'in_progress',
+          requestCount: 1,
+          submittedAt: '2026-01-01 00:00:00',
+        })
+        .run();
+      const id = seed({ enrichStatus: 'batched', enrichBatchId: 1 }).id;
+      api.state.batches.set('msgbatch_late', batchObject({ id: 'msgbatch_late' }));
+
+      await pollBatches();
+
+      expect(batchRows()[0]).toMatchObject({
+        status: 'failed',
+        error: 'Still in progress after 48 hours',
+      });
+      expect(row(id).enrichStatus).toBe('none');
+    });
+
+    it('fails a batch stuck in_progress for more than 48 hours that Anthropic cannot return, and resets its articles to none without an attempt', async () => {
       const warn = vi.spyOn(logger, 'warn');
       dbMock.mock
         .db!.insert(aiBatches)

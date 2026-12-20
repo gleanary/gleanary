@@ -38,7 +38,10 @@ import type { AiBatch, EnrichBackfillScope, SourceType } from '@/types';
 
 /** Articles per batch request (and per tick): anything left over goes in the next tick. */
 export const BATCH_MAX_REQUESTS = 500;
-/** A batch still `in_progress` this long after submit is failed; Anthropic expires at 24 h. */
+/**
+ * A batch still `in_progress` locally this long after submit is checked with Anthropic
+ * (which ends every batch within 24 h): ended → applied, else or unreachable → failed.
+ */
 export const BATCH_STUCK_HOURS = 48;
 /** Anthropic keeps batch results this long; an unprocessed batch past it is failed. */
 export const BATCH_RESULTS_RETENTION_DAYS = 29;
@@ -331,28 +334,30 @@ function failBatch(batch: AiBatch, reason: string): void {
   );
 }
 
-/** Fails batches stuck `in_progress` past `BATCH_STUCK_HOURS`, or unprocessed past retention. */
+/** Fails `ended` batches whose results Anthropic no longer keeps (`BATCH_RESULTS_RETENTION_DAYS`). */
 function expireBatches(): void {
-  const stuckSince = sql`datetime('now', ${`-${BATCH_STUCK_HOURS} hours`})`;
   const retainedSince = sql`datetime('now', ${`-${BATCH_RESULTS_RETENTION_DAYS} days`})`;
   const expired = db
     .select()
     .from(aiBatches)
-    .where(
-      or(
-        and(eq(aiBatches.status, 'in_progress'), lt(aiBatches.submittedAt, stuckSince)),
-        and(eq(aiBatches.status, 'ended'), lt(aiBatches.submittedAt, retainedSince)),
-      ),
-    )
+    .where(and(eq(aiBatches.status, 'ended'), lt(aiBatches.submittedAt, retainedSince)))
     .all();
   for (const batch of expired) {
-    failBatch(
-      batch,
-      batch.status === 'in_progress'
-        ? `Still in progress after ${BATCH_STUCK_HOURS} hours`
-        : `Results not processed within ${BATCH_RESULTS_RETENTION_DAYS} days`,
-    );
+    failBatch(batch, `Results not processed within ${BATCH_RESULTS_RETENTION_DAYS} days`);
   }
+}
+
+/** Ids of the batches `in_progress` locally for more than `BATCH_STUCK_HOURS`. */
+function stuckBatchIds(): Set<number> {
+  const stuckSince = sql`datetime('now', ${`-${BATCH_STUCK_HOURS} hours`})`;
+  return new Set(
+    db
+      .select({ id: aiBatches.id })
+      .from(aiBatches)
+      .where(and(eq(aiBatches.status, 'in_progress'), lt(aiBatches.submittedAt, stuckSince)))
+      .all()
+      .map((row) => row.id),
+  );
 }
 
 /** Counters of one batch's results, for the log. */
@@ -478,10 +483,26 @@ function applyResult(ctx: ApplyContext, item: BatchResult): void {
  * applied whole or not at all. A failure while streaming leaves the row `ended` for the next
  * tick (applying is idempotent through the batch-id guard).
  */
-async function processBatch(batch: AiBatch): Promise<void> {
+async function processBatch(batch: AiBatch, stuck: boolean): Promise<void> {
   const client = getAnthropicClient();
-  const remote = await client.messages.batches.retrieve(batch.anthropicBatchId);
-  if (remote.processing_status !== 'ended') return;
+  let remote: Anthropic.Messages.MessageBatch;
+  try {
+    remote = await client.messages.batches.retrieve(batch.anthropicBatchId);
+  } catch (error) {
+    // A stuck batch is given up only once Anthropic has been asked: results that are
+    // ready there (kept 29 days) must not be thrown away for a poll that did not run.
+    if (!stuck) throw error;
+    logger.warn(
+      { err: error, event: 'enrich_batch_poll_failed', batchId: batch.id },
+      'Stuck enrichment batch could not be retrieved',
+    );
+    failBatch(batch, `Unreachable after ${BATCH_STUCK_HOURS} hours`);
+    return;
+  }
+  if (remote.processing_status !== 'ended') {
+    if (stuck) failBatch(batch, `Still in progress after ${BATCH_STUCK_HOURS} hours`);
+    return;
+  }
 
   if (batch.status === 'in_progress') {
     const counts = remote.request_counts;
@@ -533,12 +554,14 @@ async function processBatch(batch: AiBatch): Promise<void> {
 
 /**
  * The scheduler's batch poll step (§2.5): fails expired batches, then retrieves every open
- * one and applies the results of those that ended. A failing batch is logged and the others
- * are still polled. Does nothing without an API key.
+ * one and applies the results of those that ended; one `in_progress` past
+ * `BATCH_STUCK_HOURS` is failed unless Anthropic reports it ended. A failing batch is logged
+ * and the others are still polled. Does nothing without an API key.
  */
 export async function pollBatches(): Promise<void> {
   if (!getConfig('anthropic_api_key')) return;
   expireBatches();
+  const stuck = stuckBatchIds();
   const open = db
     .select()
     .from(aiBatches)
@@ -547,7 +570,7 @@ export async function pollBatches(): Promise<void> {
     .all();
   for (const batch of open) {
     try {
-      await processBatch(batch);
+      await processBatch(batch, stuck.has(batch.id));
     } catch (error) {
       logger.warn(
         {
