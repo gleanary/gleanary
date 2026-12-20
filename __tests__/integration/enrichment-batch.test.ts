@@ -17,7 +17,7 @@ vi.mock('@/db', () => dbMock.mock);
 
 import { getTestArticle, insertTestArticle, insertTestSource } from './setup';
 import { aiBatches, aiUsage, articles } from '@/db/schema';
-import { resetClient } from '@/lib/ai';
+import { getAnthropicClient, resetClient } from '@/lib/ai';
 import { clearSettingsCache, setSetting } from '@/lib/settings';
 import { logger } from '@/lib/logger';
 import { ExternalServiceError } from '@/lib/errors';
@@ -214,6 +214,22 @@ describe('enrichment batch path', () => {
       expect(warn).toHaveBeenCalledWith(
         expect.objectContaining({ event: 'enrich_batch_submit_failed', count: 2 }),
         expect.any(String),
+      );
+    });
+
+    it('creates the batch with no SDK retry and its own timeout: a retry after a timeout the API accepted would pay for a second batch', async () => {
+      const create = vi.spyOn(getAnthropicClient().messages.batches, 'create');
+      const id = seed().id;
+
+      await submitBatch([id]);
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({ requests: expect.any(Array) }),
+        {
+          maxRetries: 0,
+          timeout: 120_000,
+        },
       );
     });
 

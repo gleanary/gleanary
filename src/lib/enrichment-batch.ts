@@ -43,6 +43,12 @@ export const BATCH_MAX_REQUESTS = 500;
  * (which ends every batch within 24 h): ended → applied, else or unreachable → failed.
  */
 export const BATCH_STUCK_HOURS = 48;
+/**
+ * The create call carries up to `BATCH_MAX_REQUESTS` article texts, so it gets its own
+ * timeout and no SDK retry: a retry after a timeout the API had in fact accepted would
+ * create and pay for a second batch that nothing records.
+ */
+const BATCH_CREATE_TIMEOUT_MS = 120_000;
 /** Anthropic keeps batch results this long; an unprocessed batch past it is failed. */
 export const BATCH_RESULTS_RETENTION_DAYS = 29;
 
@@ -181,7 +187,10 @@ export async function submitBatch(
 
   let batch: Anthropic.Messages.MessageBatch;
   try {
-    batch = await client.messages.batches.create({ requests });
+    batch = await client.messages.batches.create(
+      { requests },
+      { maxRetries: 0, timeout: BATCH_CREATE_TIMEOUT_MS },
+    );
   } catch (error) {
     logger.warn(
       { err: error, event: 'enrich_batch_submit_failed', count: requests.length },
