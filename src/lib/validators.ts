@@ -15,6 +15,7 @@ import {
   SEARCH_ENTITY_TYPES,
   ENRICH_MODES,
   ENRICH_POLICY_SOURCE_TYPES,
+  ENRICH_BACKFILL_SCOPES,
 } from '@/types';
 import {
   ANTHROPIC_MODELS,
@@ -359,12 +360,6 @@ export const indexSchema = z.object({
   force: z.boolean().optional().default(false),
 });
 
-/** Validates POST /api/ai/index/backfill request body */
-export const backfillSchema = z.object({
-  batchSize: z.number().int().min(1).max(50).optional().default(10),
-  limit: z.number().int().positive().optional(),
-});
-
 /** Validates POST /api/ai/explain request body */
 export const explainSchema = z.object({
   highlightId: z.number().int().positive(),
@@ -412,6 +407,13 @@ export async function readOptionalJsonBody(req: Request): Promise<unknown> {
 /** Validates POST /api/articles/[id]/enrich request body (an empty body is `{}`) */
 export const enrichArticleSchema = z.object({
   force: z.boolean().optional(),
+});
+
+/** Validates POST /api/ai/enrich/backfill request body (`dryRun` defaults to true) */
+export const enrichBackfillSchema = z.object({
+  scope: z.enum(ENRICH_BACKFILL_SCOPES),
+  sourceTypes: z.array(sourceTypeEnum).min(1).optional(),
+  dryRun: z.boolean().default(true),
 });
 
 // --- Settings ---

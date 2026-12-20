@@ -89,26 +89,8 @@ export async function trackAiCall<T>(
     throw err;
   } finally {
     const durationMs = Date.now() - startMs;
-    try {
-      await db.insert(aiUsage).values({
-        feature: ctx.feature,
-        model: usage.model || 'unknown',
-        status,
-        errorKind: errorKind ?? null,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        cacheReadTokens: usage.cacheReadTokens,
-        cacheWriteTokens: usage.cacheWriteTokens,
-        webSearchCount: usage.webSearchCount,
-        runId: ctx.runId ?? null,
-        resourceType: ctx.resourceType ?? null,
-        resourceId: ctx.resourceId ?? null,
-        durationMs,
-      });
-    } catch (dbErr) {
-      // DB insert failure must never mask the original SDK error
-      logger.error({ err: dbErr, feature: ctx.feature }, 'Failed to write ai_usage row');
-    }
+    // A DB insert failure must never mask the original SDK error: insertUsageRow logs it.
+    insertUsageRow(ctx, usage, { status, errorKind, durationMs });
     if (thrownError === undefined) {
       logger.info(
         { event: 'ai_usage_tracked', feature: ctx.feature, status, durationMs },
@@ -116,6 +98,51 @@ export async function trackAiCall<T>(
       );
     }
   }
+}
+
+/** The columns that vary per write path; the rest comes from the context and the usage. */
+interface UsageRowExtras {
+  status: 'success' | 'error';
+  errorKind: ErrorKind | null;
+  durationMs: number;
+  pagesProcessed?: number;
+}
+
+/** The one `ai_usage` insert. A failure is logged, never thrown (it must not mask a call's error). */
+function insertUsageRow(ctx: TrackingContext, usage: UsageData, extras: UsageRowExtras): void {
+  try {
+    db.insert(aiUsage)
+      .values({
+        feature: ctx.feature,
+        model: usage.model || 'unknown',
+        status: extras.status,
+        errorKind: extras.errorKind,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+        webSearchCount: usage.webSearchCount,
+        pagesProcessed: extras.pagesProcessed ?? null,
+        runId: ctx.runId ?? null,
+        resourceType: ctx.resourceType ?? null,
+        resourceId: ctx.resourceId ?? null,
+        durationMs: extras.durationMs,
+      })
+      .run();
+  } catch (dbErr) {
+    logger.error({ err: dbErr, feature: ctx.feature }, 'Failed to write ai_usage row');
+  }
+}
+
+/**
+ * Writes one successful `ai_usage` row for a call that was not made through `trackAiCall`:
+ * a Message Batches result, whose request ran on Anthropic's side. `durationMs` is 0.
+ * A write failure is logged, never thrown.
+ * @param ctx - Feature label, run id and resource reference
+ * @param usage - Token counts and model of the result
+ */
+export function recordAiUsage(ctx: TrackingContext, usage: UsageData): void {
+  insertUsageRow(ctx, usage, { status: 'success', errorKind: null, durationMs: 0 });
 }
 
 /**
@@ -130,29 +157,23 @@ export async function recordPageBasedUsage(params: {
   resourceType?: AiUsageResourceType;
   resourceId?: number;
 }): Promise<void> {
-  try {
-    await db.insert(aiUsage).values({
-      feature: params.feature,
+  insertUsageRow(
+    { feature: params.feature, resourceType: params.resourceType, resourceId: params.resourceId },
+    {
       model: params.model,
-      status: 'success',
-      errorKind: null,
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       webSearchCount: 0,
-      pagesProcessed: params.pagesProcessed,
-      runId: null,
-      resourceType: params.resourceType ?? null,
-      resourceId: params.resourceId ?? null,
+    },
+    {
+      status: 'success',
+      errorKind: null,
       durationMs: params.durationMs,
-    });
-  } catch (dbErr) {
-    logger.error(
-      { err: dbErr, feature: params.feature },
-      'Failed to write page-based ai_usage row',
-    );
-  }
+      pagesProcessed: params.pagesProcessed,
+    },
+  );
 }
 
 /**

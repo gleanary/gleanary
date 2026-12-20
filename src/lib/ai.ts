@@ -149,14 +149,15 @@ export function requireAnthropicApiKey(): string {
 }
 
 /**
- * Returns the Anthropic SDK client singleton.
+ * Returns the Anthropic SDK client singleton, also for callers that use SDK resources this
+ * module does not wrap (the enrichment batch path uses `messages.batches`).
  * The SDK resolves the API key per request, so a key changed in Settings applies
  * on the next call. The eager check keeps the 503: the SDK wraps errors thrown
  * by the key function in a generic AnthropicError.
  * @returns Anthropic client instance
  * @throws ExternalServiceError (503) when no API key is configured
  */
-function getClient(): Anthropic {
+export function getAnthropicClient(): Anthropic {
   requireAnthropicApiKey();
   _client ??= new Anthropic({
     apiKey: async () => requireAnthropicApiKey(),
@@ -460,7 +461,7 @@ async function callClaudeBase(
   timeoutMs?: number,
   maxRetries?: number,
 ): Promise<ClaudeCallResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
   try {
     return await trackAiCall({ ...ctx, model }, async () => {
       const response = await client.messages.create(
@@ -554,8 +555,14 @@ export async function callClaude(
   return text;
 }
 
-/** Token usage of a completed message, in the shape `trackAiCall` records. */
-function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
+/**
+ * Token usage of a Claude response, as `ai_usage` records it.
+ * @param model - The model the request named (responses echo it, but the request id is the
+ *   one Settings knows)
+ * @param usage - The response's `usage` block
+ * @returns The usage data for `trackAiCall` or `recordAiUsage`
+ */
+export function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
   return {
     model,
     inputTokens: usage.input_tokens,
@@ -564,6 +571,20 @@ function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
     cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
     webSearchCount: usage.server_tool_use?.web_search_requests ?? 0,
   };
+}
+
+/**
+ * Reads a forced tool-use response: the input of the first `tool_use` block named `toolName`
+ * (null when there is none) and the stop reason. Shared by the live call and the batch results.
+ * @param message - A Claude message (a live response or a batch result's message)
+ * @param toolName - The forced tool's name
+ * @returns The tool input and the stop reason
+ */
+export function toolCallResultOf(message: Anthropic.Message, toolName: string): ToolCallResult {
+  const block = message.content.find(
+    (b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === toolName,
+  );
+  return { input: block ? block.input : null, stopReason: message.stop_reason };
 }
 
 /**
@@ -584,22 +605,18 @@ export async function callClaudeTool(
   ctx: TrackingContext,
   options: { timeoutMs: number },
 ): Promise<ToolCallResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
   try {
     return await trackAiCall({ ...ctx, model: params.model }, async () => {
       const response = await client.messages.create(params, {
         timeout: options.timeoutMs,
         // The SDK default (2) combined with the scaled timeout would let one request hang
         // for about 15 minutes and re-send the full input each time. 0 under test, where
-        // getClient() also disables retries, so a mocked 5xx is not retried.
+        // getAnthropicClient() also disables retries, so a mocked 5xx is not retried.
         maxRetries: process.env.NODE_ENV === 'test' ? 0 : 1,
       });
-      const block = response.content.find(
-        (b): b is Anthropic.ToolUseBlock =>
-          b.type === 'tool_use' && b.name === params.tool_choice.name,
-      );
       return {
-        result: { input: block ? block.input : null, stopReason: response.stop_reason },
+        result: toolCallResultOf(response, params.tool_choice.name),
         usage: usageOf(params.model, response.usage),
       };
     });
@@ -649,7 +666,7 @@ export interface StreamResult {
  * @throws ExternalServiceError if the API call fails
  */
 export async function callClaudeStreaming(params: StreamParams): Promise<StreamResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
 
   try {
     return await trackAiCall({ ...params.ctx, model: params.model }, async () => {

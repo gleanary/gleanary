@@ -1,5 +1,6 @@
 import { logger } from '@/lib/logger';
 import { CLAUDE_PRICING, type ClaudeModelId } from '@/lib/models';
+import type { AiUsageFeature } from '@/types';
 
 // Claude model pricing is maintained in src/lib/models.ts (ALL_CLAUDE_MODELS).
 // Add new Claude models there — this file derives the Claude rate card automatically.
@@ -31,8 +32,16 @@ export const PAGE_BASED_PRICING: Record<string, { perPageUsd: number }> = {
   'mistral-ocr-4-0': { perPageUsd: 0.004 }, // pinned Jun 2026; price doubled from OCR 3
 };
 
+/** Message Batches are billed at half the live rate (applied to `article_enrich_batch` rows). */
+export const BATCH_DISCOUNT = 0.5;
+
+/** The `ai_usage` feature value whose rows are priced at `BATCH_DISCOUNT`. */
+export const BATCH_FEATURE: AiUsageFeature = 'article_enrich_batch';
+
 export interface UsageRow {
   model: string;
+  /** The `ai_usage` feature; `BATCH_FEATURE` rows get the batch discount. */
+  feature: string;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -48,8 +57,13 @@ export interface CostEstimate {
   estimatedDurationSec: { min: number; max: number };
 }
 
-/** Strip 8-digit date snapshot suffix: claude-haiku-4-5-20251001 → claude-haiku-4-5 */
-function normalizeModelId(model: string): string {
+/**
+ * Strips the 8-digit date snapshot suffix of an API id, so it matches `MODEL_PRICING`:
+ * claude-haiku-4-5-20251001 → claude-haiku-4-5. Other ids are returned unchanged.
+ * @param model - A model id as stored in `ai_usage` or Settings
+ * @returns The normalized id
+ */
+export function normalizeModelId(model: string): string {
   return model.replace(/-\d{8}$/, '');
 }
 
@@ -81,7 +95,8 @@ export function computeCost(row: UsageRow): number {
       row.cacheReadTokens * tokenPricing.cacheRead +
       row.cacheWriteTokens * tokenPricing.cacheWrite) /
     1_000_000;
-  return tokenCost + row.webSearchCount * WEB_SEARCH_COST_USD;
+  const discount = row.feature === BATCH_FEATURE ? BATCH_DISCOUNT : 1;
+  return tokenCost * discount + row.webSearchCount * WEB_SEARCH_COST_USD;
 }
 
 /**
@@ -94,8 +109,10 @@ export function aggregateCost(rows: UsageRow[]): number {
 }
 
 /**
- * Estimate cost for a planned call given ceilings. Used by the research pre-flight modal.
- * @param params - Model, token ceilings, and optional subagent parameters
+ * Estimate cost for a planned call given ceilings. Used by the research pre-flight modal and
+ * the enrichment backfill. `model` must be a normalized id (see `normalizeModelId`).
+ * @param params - Model, token ceilings, optional subagent parameters and an optional
+ *   multiplier on token costs (`BATCH_DISCOUNT` for the Batch API; default 1)
  * @returns Cost estimate with min/max bounds and duration estimate
  */
 export function estimateCost(params: {
@@ -104,6 +121,7 @@ export function estimateCost(params: {
   minOutputTokens: number;
   maxOutputTokens: number;
   maxWebSearches: number;
+  discount?: number;
   subagents?: {
     model: ModelId;
     count: number;
@@ -112,26 +130,23 @@ export function estimateCost(params: {
     maxWebSearches: number;
   };
 }): CostEstimate {
-  const pricing = MODEL_PRICING[params.model];
+  const discount = params.discount ?? 1;
+  const tokenUsd = (model: ModelId, inputTokens: number, outputTokens: number) => {
+    const pricing = MODEL_PRICING[model];
+    return ((inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000) * discount;
+  };
 
-  const minTokenCost =
-    (params.maxInputTokens * pricing.input + params.minOutputTokens * pricing.output) / 1_000_000;
-  const maxTokenCost =
-    (params.maxInputTokens * pricing.input + params.maxOutputTokens * pricing.output) / 1_000_000;
-  const searchCost = params.maxWebSearches * WEB_SEARCH_COST_USD;
-
-  const minUsd = minTokenCost;
-  let maxUsd = maxTokenCost + searchCost;
+  const minUsd = tokenUsd(params.model, params.maxInputTokens, params.minOutputTokens);
+  let maxUsd =
+    tokenUsd(params.model, params.maxInputTokens, params.maxOutputTokens) +
+    params.maxWebSearches * WEB_SEARCH_COST_USD;
 
   if (params.subagents) {
     const sub = params.subagents;
-    const subPricing = MODEL_PRICING[sub.model];
-    const subMaxCost =
+    maxUsd +=
       sub.count *
-      ((sub.maxInputTokens * subPricing.input + sub.maxOutputTokens * subPricing.output) /
-        1_000_000 +
+      (tokenUsd(sub.model, sub.maxInputTokens, sub.maxOutputTokens) +
         sub.maxWebSearches * WEB_SEARCH_COST_USD);
-    maxUsd += subMaxCost;
   }
 
   // Rough duration: ~60 tok/s output for Sonnet/Haiku, ~30 tok/s for Opus

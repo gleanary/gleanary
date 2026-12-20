@@ -130,10 +130,18 @@ export const MODEL_PRICING = {
 // $10 per 1,000 web searches = $0.01 per search
 export const WEB_SEARCH_COST_USD = 0.01;
 
+/** Message Batches are billed at half the live rate (applied to `article_enrich_batch` rows). */
+export const BATCH_DISCOUNT = 0.5;
+
 export type ModelId = keyof typeof MODEL_PRICING;
+
+/** Strips the date suffix of an API id (claude-haiku-4-5-20251001 → claude-haiku-4-5). */
+export function normalizeModelId(model: string): string;
 
 export interface UsageRow {
   model: string;
+  /** The `ai_usage` feature; `article_enrich_batch` rows get the batch discount. */
+  feature?: string | null;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -153,13 +161,14 @@ export interface CostEstimate {
   estimatedDurationSec: { min: number; max: number };
 }
 
-/** Estimate cost for a planned call given ceilings. Used by the research pre-flight modal. */
+/** Estimate cost for a planned call given ceilings. Used by the research pre-flight modal and the enrichment backfill. */
 export function estimateCost(params: {
-  model: ModelId;
+  model: ModelId; // normalized: pass API ids through normalizeModelId first
   maxInputTokens: number;
   minOutputTokens: number;
   maxOutputTokens: number;
   maxWebSearches: number;
+  discount?: number; // multiplier on token costs, default 1; BATCH_DISCOUNT for the Batch API
   subagents?: {
     model: ModelId;
     count: number;
@@ -174,6 +183,7 @@ export function estimateCost(params: {
 
 - **Unknown model → cost 0 + warning.** If Anthropic ships a new model before the rate card is updated, we log a warning but still write the usage row with correct token counts. Cost back-fills automatically once `MODEL_PRICING` is updated.
 - **Deprecated models stay in the table.** Removing old model IDs silently zeroes out their historical cost. Keep all known model IDs forever.
+- **Batch pricing is a row property.** `computeCost` halves the token cost of a row whose `feature` is `article_enrich_batch`; the dashboard queries select whole rows, so `feature` always reaches it. `estimateCost` takes the same `BATCH_DISCOUNT` as an optional multiplier for the backfill estimate.
 - **`estimateCost` takes ceilings, not guesses.** The research modal presets use `max_tokens` and `max_uses` that are hard-enforced in the API call. The returned `[minUsd, maxUsd]` is an actual bound: minimum = "plan + 1 search + small synthesis"; maximum = "every cap hit."
 
 ---
@@ -196,6 +206,9 @@ export interface UsageData {
   cacheWriteTokens: number;
   webSearchCount: number;
 }
+
+/** Writes one successful row for a call not made through trackAiCall (a Message Batches result); durationMs is 0. */
+export function recordAiUsage(ctx: TrackingContext, usage: UsageData): void;
 
 /**
  * Wraps a Claude SDK call. Writes a row to ai_usage on both success and failure.
@@ -227,26 +240,28 @@ export function newRunId(): string; // UUID v4
 
 Every existing call site passes a `TrackingContext`. Examples:
 
-| Feature site               | `feature`                | Resource                                     | Notes                           |
-| -------------------------- | ------------------------ | -------------------------------------------- | ------------------------------- |
-| `summarizeArticle(id)`     | `summarize`              | `{ type: 'article', id }`                    |                                 |
-| `autoTagArticle(id)`       | `tag`                    | `{ type: 'article', id }`                    |                                 |
-| `explainHighlight(id)`     | `explain`                | `{ type: 'highlight', id }`                  |                                 |
-| `generateArticleIndex(id)` | `ai_index`               | `{ type: 'article', id }`                    |                                 |
-| `cleanArticleHtml(id)`     | `ai_clean`               | `{ type: 'article', id }`                    |                                 |
-| `generateDraft(draftId)`   | `draft_generation`       | `{ type: 'draft', id: draftId }`             |                                 |
-| Chat keyword expansion     | `chat_keyword_expansion` | `{ type: 'chat_session', id: sessionId }`    |                                 |
-| Chat main answer           | `chat`                   | `{ type: 'chat_session', id: sessionId }`    |                                 |
-| Chat title generation      | `chat_title_generation`  | `{ type: 'chat_session', id: sessionId }`    |                                 |
-| Lint connections check     | `lint_connections`       | none                                         | Global check                    |
-| Lint contradictions check  | `lint_contradictions`    | none                                         |                                 |
-| Lint gaps check            | `lint_gaps`              | none                                         |                                 |
-| Voice profile extraction   | `voice_extraction`       | none                                         | User-scoped; always user 1      |
-| Thesis suggestions         | `thesis_suggest`         | none                                         | Operates on unlinked highlights |
-| Highlight suggestions      | `highlight_suggest`      | `{ type: 'thesis', id: thesisId }`           |                                 |
-| Research plan              | `research_plan`          | `{ type: 'thesis', id: thesisId }` + `runId` | Opus                            |
-| Research subagent          | `research_subagent`      | `{ type: 'thesis', id: thesisId }` + `runId` | Sonnet × N                      |
-| Research synthesis         | `research_synthesis`     | `{ type: 'thesis', id: thesisId }` + `runId` | Opus                            |
+| Feature site               | `feature`                | Resource                                     | Notes                                                                                                |
+| -------------------------- | ------------------------ | -------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `summarizeArticle(id)`     | `summarize`              | `{ type: 'article', id }`                    |                                                                                                      |
+| `autoTagArticle(id)`       | `tag`                    | `{ type: 'article', id }`                    |                                                                                                      |
+| `explainHighlight(id)`     | `explain`                | `{ type: 'highlight', id }`                  |                                                                                                      |
+| `generateArticleIndex(id)` | `ai_index`               | `{ type: 'article', id }`                    |                                                                                                      |
+| `cleanArticleHtml(id)`     | `ai_clean`               | `{ type: 'article', id }`                    |                                                                                                      |
+| `generateDraft(draftId)`   | `draft_generation`       | `{ type: 'draft', id: draftId }`             |                                                                                                      |
+| Chat keyword expansion     | `chat_keyword_expansion` | `{ type: 'chat_session', id: sessionId }`    |                                                                                                      |
+| Chat main answer           | `chat`                   | `{ type: 'chat_session', id: sessionId }`    |                                                                                                      |
+| Chat title generation      | `chat_title_generation`  | `{ type: 'chat_session', id: sessionId }`    |                                                                                                      |
+| Lint connections check     | `lint_connections`       | none                                         | Global check                                                                                         |
+| Lint contradictions check  | `lint_contradictions`    | none                                         |                                                                                                      |
+| Lint gaps check            | `lint_gaps`              | none                                         |                                                                                                      |
+| Voice profile extraction   | `voice_extraction`       | none                                         | User-scoped; always user 1                                                                           |
+| Thesis suggestions         | `thesis_suggest`         | none                                         | Operates on unlinked highlights                                                                      |
+| Highlight suggestions      | `highlight_suggest`      | `{ type: 'thesis', id: thesisId }`           |                                                                                                      |
+| Research plan              | `research_plan`          | `{ type: 'thesis', id: thesisId }` + `runId` | Opus                                                                                                 |
+| Research subagent          | `research_subagent`      | `{ type: 'thesis', id: thesisId }` + `runId` | Sonnet × N                                                                                           |
+| Research synthesis         | `research_synthesis`     | `{ type: 'thesis', id: thesisId }` + `runId` | Opus                                                                                                 |
+| Article enrichment (live)  | `article_enrich`         | `{ type: 'article', id }`                    | `callClaudeTool`                                                                                     |
+| Article enrichment (batch) | `article_enrich_batch`   | `{ type: 'article', id }` + `runId`          | `recordAiUsage` per succeeded batch result; `runId` = Anthropic batch id; priced at `BATCH_DISCOUNT` |
 
 ### Research run flow
 

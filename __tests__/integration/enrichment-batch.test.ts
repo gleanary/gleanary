@@ -1,0 +1,577 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { eq } from 'drizzle-orm';
+import { server, setupHandlers } from '../mocks/server';
+import {
+  BATCHES_URL,
+  batchObject,
+  endBatch,
+  failedResult,
+  mockBatchApi,
+  succeededResult,
+} from '../mocks/anthropic-batches';
+import { ACTIVE_MODEL_IDS } from '../mocks/active-models';
+
+const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
+vi.mock('@/db', () => dbMock.mock);
+
+import { getTestArticle, insertTestArticle, insertTestSource } from './setup';
+import { aiBatches, aiUsage, articles } from '@/db/schema';
+import { resetClient } from '@/lib/ai';
+import { clearSettingsCache, setSetting } from '@/lib/settings';
+import { logger } from '@/lib/logger';
+import { ExternalServiceError } from '@/lib/errors';
+import { DEFAULT_ENRICH_MODEL, ENRICH_MODEL_IDS } from '@/lib/models';
+import { ENRICH_MAX_ATTEMPTS, ENRICH_PROMPT, ENRICH_TOOL_NAME } from '@/lib/enrichment-core';
+import {
+  BATCH_MAX_REQUESTS,
+  pollBatches,
+  submitBatch,
+  submitDueBatch,
+} from '@/lib/enrichment-batch';
+
+const OTHER_MODEL = ENRICH_MODEL_IDS.find((id) => id !== DEFAULT_ENRICH_MODEL)!;
+const OLD_UPDATED_AT = '2020-01-01 00:00:00';
+
+const api = mockBatchApi();
+setupHandlers(...api.handlers);
+
+function seed(values: Partial<Parameters<typeof insertTestArticle>[1]> = {}) {
+  return insertTestArticle(dbMock.mock.db!, {
+    title: 'Batch article',
+    contentMarkdown: 'A detailed article about **testing** patterns.\n\nIt has two paragraphs.',
+    updatedAt: OLD_UPDATED_AT,
+    ...values,
+  });
+}
+
+const row = (id: number) => getTestArticle(dbMock.mock.db!, id);
+const batchRows = () => dbMock.mock.db!.select().from(aiBatches).all();
+const usageRows = () => dbMock.mock.db!.select().from(aiUsage).all();
+
+function rssSourceId() {
+  return insertTestSource(dbMock.mock.db!, {
+    type: 'rss_feed',
+    name: 'Feed',
+    feedUrl: 'https://example.com/feed.xml',
+  });
+}
+
+function setBatchPolicy(type: 'web_save' | 'rss_feed' = 'web_save') {
+  setSetting(`enrich_mode_${type}`, 'batch', { encrypted: false });
+  clearSettingsCache();
+}
+
+describe('enrichment batch path', () => {
+  beforeEach(() => {
+    vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-test-dummy-key');
+    dbMock.setup();
+    clearSettingsCache();
+    resetClient();
+    api.state.created.length = 0;
+    api.state.ids.length = 0;
+    api.state.batches.clear();
+    api.state.results.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  describe('submitBatch', () => {
+    it('sends one request per article with its model and the live prompt and tool, then marks the articles batched with the new ai_batches id', async () => {
+      setSetting('enrich_model_rss_feed', OTHER_MODEL, { encrypted: false });
+      clearSettingsCache();
+      const web = seed().id;
+      const rss = seed({ sourceId: rssSourceId() }).id;
+
+      const result = await submitBatch([web, rss]);
+
+      expect(result).toEqual({ batchId: 1, submitted: 2, skipped: 0 });
+      const [requests] = api.state.created;
+      expect(requests).toHaveLength(2);
+      const byId = new Map(requests!.map((r) => [r.custom_id, r.params]));
+      expect([...byId.keys()].sort()).toEqual([`article-${rss}`, `article-${web}`].sort());
+      expect(byId.get(`article-${web}`)!.model).toBe(DEFAULT_ENRICH_MODEL);
+      expect(byId.get(`article-${rss}`)!.model).toBe(OTHER_MODEL);
+      for (const params of byId.values()) {
+        expect(ACTIVE_MODEL_IDS.has(params.model as string)).toBe(true);
+        expect(params.system).toBe(ENRICH_PROMPT);
+        expect(params.tool_choice).toEqual({ type: 'tool', name: ENRICH_TOOL_NAME });
+        expect((params.tools as Array<{ name: string }>)[0]!.name).toBe(ENRICH_TOOL_NAME);
+        expect(params.thinking).toEqual({ type: 'disabled' });
+        expect(params.messages).toEqual([
+          { role: 'user', content: expect.stringContaining('Article content:') },
+        ]);
+      }
+
+      expect(batchRows()).toEqual([
+        expect.objectContaining({
+          id: 1,
+          anthropicBatchId: 'msgbatch_test_1',
+          purpose: 'article_enrich',
+          status: 'in_progress',
+          requestCount: 2,
+          endedAt: null,
+          processedAt: null,
+        }),
+      ]);
+      for (const id of [web, rss]) {
+        expect(row(id)).toMatchObject({
+          enrichStatus: 'batched',
+          enrichBatchId: 1,
+          enrichTruncated: false,
+          updatedAt: OLD_UPDATED_AT,
+        });
+      }
+    });
+
+    it('records truncation at submit time and tells the model the coverage', async () => {
+      setSetting('enrich_max_input_tokens', '10000', { encrypted: false });
+      clearSettingsCache();
+      const long = seed({ contentMarkdown: 'word '.repeat(12_000) }).id;
+      const short = seed().id;
+
+      await submitBatch([long, short]);
+
+      expect(row(long).enrichTruncated).toBe(true);
+      expect(row(short).enrichTruncated).toBe(false);
+      const longRequest = api.state.created[0]!.find((r) => r.custom_id === `article-${long}`)!;
+      const message = (longRequest.params.messages as Array<{ content: string }>)[0]!.content;
+      expect(message).toMatch(/Coverage: first ~\d+% of the document \(truncated\)/);
+    });
+
+    it('marks an article with no content failed with the attempt cap and leaves it out', async () => {
+      const empty = seed({ contentMarkdown: '', contentText: '   ' }).id;
+      const full = seed().id;
+
+      expect(await submitBatch([empty, full])).toEqual({ batchId: 1, submitted: 1, skipped: 1 });
+
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${full}`]);
+      expect(row(empty)).toMatchObject({
+        enrichStatus: 'failed',
+        enrichAttempts: ENRICH_MAX_ATTEMPTS,
+      });
+      expect(batchRows()[0]!.requestCount).toBe(1);
+    });
+
+    it('creates no batch when every article is skipped or the list is empty', async () => {
+      const empty = seed({ contentMarkdown: '', contentText: '' }).id;
+      expect(await submitBatch([])).toEqual({ batchId: null, submitted: 0, skipped: 0 });
+      expect(await submitBatch([empty])).toEqual({ batchId: null, submitted: 0, skipped: 1 });
+      expect(api.state.created).toHaveLength(0);
+      expect(batchRows()).toHaveLength(0);
+    });
+
+    it('a manual submit resets the attempt count; a scheduled one keeps it', async () => {
+      const scheduled = seed({ enrichStatus: 'failed', enrichAttempts: 2 }).id;
+      const manual = seed({ enrichStatus: 'failed', enrichAttempts: 3 }).id;
+
+      await submitBatch([scheduled]);
+      await submitBatch([manual], { manual: true });
+
+      expect(row(scheduled)).toMatchObject({ enrichStatus: 'batched', enrichAttempts: 2 });
+      expect(row(manual)).toMatchObject({ enrichStatus: 'batched', enrichAttempts: 0 });
+    });
+
+    it('a create failure leaves every article as it was, writes no ai_batches row and logs enrich_batch_submit_failed', async () => {
+      const warn = vi.spyOn(logger, 'warn');
+      server.use(http.post(BATCHES_URL, () => HttpResponse.json({ error: 'x' }, { status: 500 })));
+      const plain = seed().id;
+      const overflow = seed({ enrichStatus: 'batched', enrichBatchId: null }).id;
+
+      await expect(submitBatch([plain, overflow])).rejects.toBeInstanceOf(ExternalServiceError);
+
+      expect(row(plain)).toMatchObject({ enrichStatus: 'none', enrichBatchId: null });
+      expect(row(overflow)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: null });
+      expect(batchRows()).toHaveLength(0);
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_submit_failed', count: 2 }),
+        expect.any(String),
+      );
+    });
+
+    it('does not stamp an article that a live run took while the create call was in flight', async () => {
+      const info = vi.spyOn(logger, 'info');
+      const taken = seed().id;
+      const kept = seed().id;
+      server.use(
+        http.post(BATCHES_URL, async ({ request }) => {
+          // The sweep queues it and a worker starts it between the select and the create.
+          dbMock.mock
+            .db!.update(articles)
+            .set({ enrichStatus: 'running' })
+            .where(eq(articles.id, taken))
+            .run();
+          const body = (await request.json()) as { requests: unknown[] };
+          return HttpResponse.json(
+            batchObject({
+              id: 'msgbatch_test_1',
+              request_counts: {
+                processing: body.requests.length,
+                succeeded: 0,
+                errored: 0,
+                canceled: 0,
+                expired: 0,
+              },
+            }),
+          );
+        }),
+      );
+
+      expect(await submitBatch([taken, kept])).toEqual({ batchId: 1, submitted: 2, skipped: 0 });
+
+      expect(row(taken)).toMatchObject({ enrichStatus: 'running', enrichBatchId: null });
+      expect(row(kept)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_moved', batchId: 1, count: 1 }),
+        expect.any(String),
+      );
+    });
+
+    it('throws 503 without an API key and writes nothing', async () => {
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+      const id = seed().id;
+      await expect(submitBatch([id])).rejects.toMatchObject({ statusCode: 503 });
+      expect(row(id).enrichStatus).toBe('none');
+      expect(api.state.created).toHaveLength(0);
+    });
+  });
+
+  describe('submitDueBatch (scheduler step)', () => {
+    beforeEach(() => {
+      setSetting('enrich_batch_min_articles', '3', { encrypted: false });
+      setBatchPolicy();
+    });
+
+    it('does not submit below the minimum when the oldest candidate is fresh and no overflow waits', async () => {
+      seed();
+      seed();
+      expect(await submitDueBatch()).toBe(0);
+      expect(api.state.created).toHaveLength(0);
+    });
+
+    it('submits when the count reaches enrich_batch_min_articles', async () => {
+      const ids = [seed().id, seed().id, seed().id];
+      expect(await submitDueBatch()).toBe(3);
+      expect(api.state.created[0]!.map((r) => r.custom_id).sort()).toEqual(
+        ids.map((id) => `article-${id}`).sort(),
+      );
+      for (const id of ids)
+        expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
+    it('submits when the oldest candidate is older than enrich_batch_max_age_days', async () => {
+      setSetting('enrich_batch_max_age_days', '2', { encrypted: false });
+      clearSettingsCache();
+      seed({ savedAt: '2026-01-01 00:00:00' });
+      expect(await submitDueBatch()).toBe(1);
+
+      api.state.created.length = 0;
+      seed(); // a fresh one alone is not due
+      expect(await submitDueBatch()).toBe(0);
+      expect(api.state.created).toHaveLength(0);
+    });
+
+    it('submits whatever the thresholds when an A1 overflow article waits, together with the batch-policy articles', async () => {
+      const overflow = seed({ enrichStatus: 'batched', enrichBatchId: null }).id;
+      const policy = seed().id;
+      expect(await submitDueBatch()).toBe(2);
+      expect(api.state.created[0]!.map((r) => r.custom_id).sort()).toEqual(
+        [`article-${overflow}`, `article-${policy}`].sort(),
+      );
+      expect(row(overflow)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
+    it('takes only none articles of batch-policy sources under the attempt cap, not pending review, plus the overflow', async () => {
+      setSetting('enrich_batch_min_articles', '1', { encrypted: false });
+      clearSettingsCache();
+      const policy = seed().id;
+      seed({ sourceId: rssSourceId() }); // lazy policy
+      seed({ enrichStatus: 'failed', enrichAttempts: 1 }); // failed waits for the sweep or the backfill
+      seed({ enrichAttempts: ENRICH_MAX_ATTEMPTS }); // exhausted
+      seed({ status: 'pending_review' });
+      seed({ enrichStatus: 'queued' });
+      seed({ enrichStatus: 'batched', enrichBatchId: 9 }); // already submitted
+      seed({ enrichStatus: 'done', aiSummary: '**x**' });
+
+      expect(await submitDueBatch()).toBe(1);
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${policy}`]);
+    });
+
+    it(`submits at most ${BATCH_MAX_REQUESTS} articles per tick, oldest first`, async () => {
+      const oldest = seed({ savedAt: '2020-01-01 00:00:00' }).id;
+      for (let i = 0; i < BATCH_MAX_REQUESTS; i += 1) seed();
+
+      expect(await submitDueBatch()).toBe(BATCH_MAX_REQUESTS);
+
+      const sent = api.state.created[0]!.map((r) => r.custom_id);
+      expect(sent).toHaveLength(BATCH_MAX_REQUESTS);
+      expect(sent).toContain(`article-${oldest}`);
+      const left = dbMock.mock
+        .db!.select({ id: articles.id })
+        .from(articles)
+        .where(eq(articles.enrichStatus, 'none'))
+        .all();
+      expect(left).toHaveLength(1);
+    });
+
+    it('does nothing without an API key', async () => {
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+      seed({ enrichStatus: 'batched', enrichBatchId: null });
+      expect(await submitDueBatch()).toBe(0);
+      expect(api.state.created).toHaveLength(0);
+    });
+  });
+
+  describe('pollBatches', () => {
+    it('leaves an in_progress batch and its articles alone', async () => {
+      const id = seed().id;
+      await submitBatch([id]);
+      await pollBatches();
+      expect(batchRows()[0]).toMatchObject({ status: 'in_progress', endedAt: null });
+      expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
+    it('applies an ended batch: succeeded writes the enrichment, errored, expired and canceled go back to none with one more attempt, one ai_usage row per succeeded request, and the batch becomes processed', async () => {
+      const ok = seed().id;
+      const errored = seed({ enrichAttempts: 1 }).id;
+      const expired = seed().id;
+      const canceled = seed().id;
+      await submitBatch([ok, errored, expired, canceled]);
+      endBatch(api.state, 'msgbatch_test_1', [
+        succeededResult(ok, { model: OTHER_MODEL }),
+        failedResult(errored, 'errored'),
+        failedResult(expired, 'expired'),
+        failedResult(canceled, 'canceled'),
+      ]);
+
+      await pollBatches();
+
+      const done = row(ok);
+      expect(done).toMatchObject({
+        enrichStatus: 'done',
+        enrichBatchId: 1,
+        enrichAttempts: 0,
+        aiTags: JSON.stringify(['testing', 'software-engineering']),
+        updatedAt: OLD_UPDATED_AT,
+      });
+      expect(done.aiSummary).toMatch(/^\*\*Unit tests catch regressions cheaply/);
+      expect(done.aiIndex).toMatch(/^TOPICS: software testing/);
+      expect(done.enrichedAt).not.toBeNull();
+      expect(row(errored)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 2 });
+      expect(row(expired)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(row(canceled)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+
+      expect(usageRows()).toEqual([
+        expect.objectContaining({
+          feature: 'article_enrich_batch',
+          model: OTHER_MODEL,
+          status: 'success',
+          inputTokens: 1843,
+          outputTokens: 412,
+          runId: 'msgbatch_test_1',
+          resourceType: 'article',
+          resourceId: ok,
+        }),
+      ]);
+      expect(batchRows()[0]).toMatchObject({
+        status: 'processed',
+        succeededCount: 1,
+        erroredCount: 3,
+      });
+      expect(batchRows()[0]!.endedAt).not.toBeNull();
+      expect(batchRows()[0]!.processedAt).not.toBeNull();
+    });
+
+    it('ignores a succeeded result for an article that is no longer batched with this batch id, logged enrich_batch_result_stale', async () => {
+      const info = vi.spyOn(logger, 'info');
+      const live = seed().id;
+      const resubmitted = seed().id;
+      await submitBatch([live, resubmitted]);
+      // Enriched live in the meantime (A2), and resubmitted in a later batch.
+      dbMock.mock
+        .db!.update(articles)
+        .set({ enrichStatus: 'done', enrichBatchId: null, aiSummary: '**live**' })
+        .where(eq(articles.id, live))
+        .run();
+      dbMock.mock
+        .db!.update(articles)
+        .set({ enrichBatchId: 2 })
+        .where(eq(articles.id, resubmitted))
+        .run();
+      endBatch(api.state, 'msgbatch_test_1', [succeededResult(live), succeededResult(resubmitted)]);
+
+      await pollBatches();
+
+      expect(row(live)).toMatchObject({ enrichStatus: 'done', aiSummary: '**live**' });
+      expect(row(resubmitted)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 2 });
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_result_stale', articleId: live }),
+        expect.any(String),
+      );
+      // The request was paid for whatever happened to the article.
+      expect(usageRows()).toHaveLength(2);
+      expect(batchRows()[0]!.status).toBe('processed');
+    });
+
+    it('a failed request for an article that already has a summary restores done with its attempts unchanged', async () => {
+      const legacy = seed({ enrichStatus: 'done', aiSummary: '**legacy**', enrichedAt: null }).id;
+      const fresh = seed().id;
+      await submitBatch([legacy, fresh], { manual: true });
+      endBatch(api.state, 'msgbatch_test_1', [
+        failedResult(legacy, 'expired'),
+        failedResult(fresh, 'expired'),
+      ]);
+
+      await pollBatches();
+
+      expect(row(legacy)).toMatchObject({
+        enrichStatus: 'done',
+        enrichAttempts: 0,
+        aiSummary: '**legacy**',
+      });
+      expect(row(fresh)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+    });
+
+    it('a succeeded result without a valid tool payload goes back to none with one more attempt', async () => {
+      const noTool = seed().id;
+      const badShape = seed().id;
+      await submitBatch([noTool, badShape]);
+      endBatch(api.state, 'msgbatch_test_1', [
+        succeededResult(noTool, { content: [{ type: 'text', text: 'no tool', citations: null }] }),
+        succeededResult(badShape, {
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_x',
+              name: ENRICH_TOOL_NAME,
+              input: { summary: { bottom_line: '' }, tags: [], index: {} },
+              caller: { type: 'direct' },
+            },
+          ],
+        }),
+      ]);
+
+      await pollBatches();
+
+      expect(row(noTool)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(row(badShape)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(usageRows()).toHaveLength(2);
+    });
+
+    it('a result for a deleted article or with an unknown custom_id is ignored', async () => {
+      const id = seed().id;
+      await submitBatch([id]);
+      dbMock.mock.db!.delete(articles).where(eq(articles.id, id)).run();
+      endBatch(api.state, 'msgbatch_test_1', [
+        succeededResult(id),
+        { custom_id: 'not-an-article', result: { type: 'expired' } },
+      ]);
+
+      await expect(pollBatches()).resolves.toBeUndefined();
+      expect(batchRows()[0]!.status).toBe('processed');
+    });
+
+    it('a results fetch failure leaves the batch ended for the next tick, which then applies it', async () => {
+      const id = seed().id;
+      await submitBatch([id]);
+      endBatch(api.state, 'msgbatch_test_1', [succeededResult(id)]);
+      api.state.results.delete('msgbatch_test_1'); // the results GET now 404s
+
+      await pollBatches();
+      expect(batchRows()[0]).toMatchObject({ status: 'ended' });
+      expect(batchRows()[0]!.endedAt).not.toBeNull();
+      expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+
+      api.state.results.set('msgbatch_test_1', [succeededResult(id)]);
+      await pollBatches();
+      expect(batchRows()[0]!.status).toBe('processed');
+      expect(row(id).enrichStatus).toBe('done');
+    });
+
+    it('a retrieve failure is logged and the other batches are still polled', async () => {
+      const warn = vi.spyOn(logger, 'warn');
+      const first = seed().id;
+      const second = seed().id;
+      await submitBatch([first]);
+      await submitBatch([second]);
+      api.state.batches.delete('msgbatch_test_1'); // retrieve 404s
+      endBatch(api.state, 'msgbatch_test_2', [succeededResult(second)]);
+
+      await pollBatches();
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_poll_failed', batchId: 1 }),
+        expect.any(String),
+      );
+      expect(batchRows().map((b) => b.status)).toEqual(['in_progress', 'processed']);
+      expect(row(second).enrichStatus).toBe('done');
+    });
+
+    it('fails a batch stuck in_progress for more than 48 hours and resets its articles to none without an attempt', async () => {
+      const warn = vi.spyOn(logger, 'warn');
+      dbMock.mock
+        .db!.insert(aiBatches)
+        .values({
+          anthropicBatchId: 'msgbatch_stuck',
+          status: 'in_progress',
+          requestCount: 1,
+          submittedAt: '2026-01-01 00:00:00',
+        })
+        .run();
+      const stuck = seed({ enrichStatus: 'batched', enrichBatchId: 1, enrichAttempts: 1 }).id;
+      const summarized = seed({ enrichStatus: 'batched', enrichBatchId: 1, aiSummary: '**x**' }).id;
+      const other = seed({ enrichStatus: 'batched', enrichBatchId: 2 }).id;
+
+      await pollBatches();
+
+      expect(batchRows()[0]).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('48'),
+      });
+      expect(row(stuck)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(row(summarized)).toMatchObject({ enrichStatus: 'done', enrichAttempts: 0 });
+      expect(row(other)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 2 });
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_failed', batchId: 1 }),
+        expect.any(String),
+      );
+    });
+
+    it('fails an ended batch whose results are older than 29 days', async () => {
+      dbMock.mock
+        .db!.insert(aiBatches)
+        .values({
+          anthropicBatchId: 'msgbatch_old',
+          status: 'ended',
+          requestCount: 1,
+          submittedAt: '2026-01-01 00:00:00',
+          endedAt: '2026-01-01 12:00:00',
+        })
+        .run();
+      const id = seed({ enrichStatus: 'batched', enrichBatchId: 1 }).id;
+
+      await pollBatches();
+
+      expect(batchRows()[0]).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('29'),
+      });
+      expect(row(id).enrichStatus).toBe('none');
+    });
+
+    it('does nothing without an API key', async () => {
+      const id = seed().id;
+      await submitBatch([id]);
+      endBatch(api.state, 'msgbatch_test_1', [succeededResult(id)]);
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+
+      await pollBatches();
+
+      expect(batchRows()[0]!.status).toBe('in_progress');
+      expect(row(id).enrichStatus).toBe('batched');
+    });
+  });
+});

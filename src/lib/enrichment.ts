@@ -28,6 +28,7 @@ import type {
   EnrichStatus,
   EnrichedArticleView,
   SourceType,
+  ToolCallResult,
 } from '@/types';
 
 /** Workers of the live queue that may call Claude at the same time (§2.5). */
@@ -73,7 +74,7 @@ function updateEnrichByIds(
 /**
  * The articles the background paths may pick up: in one of `statuses`, under the attempt cap,
  * not awaiting sender review, from a source whose type is in `types`. The auto sweep and the
- * status route filter by this; the batch path (Session 5) will too.
+ * status route filter by this, and the batch path builds its candidate predicate on it.
  * @param types - Source types (an empty list matches nothing)
  * @param statuses - Enrichment statuses to include
  * @returns The `WHERE` predicate on `articles`
@@ -106,6 +107,24 @@ export function resolveEnrichPolicy(sourceType: SourceType): { mode: EnrichMode;
     );
   }
   return { mode, model };
+}
+
+/**
+ * A per-run model lookup memoized by source type, for the batch submit and the backfill
+ * estimate: `resolveEnrichPolicy` logs its fallback warning on every call, so a run over many
+ * articles resolves each source type once.
+ * @returns A function from source type to the model API id
+ */
+export function enrichModelResolver(): (sourceType: SourceType) => string {
+  const models = new Map<SourceType, string>();
+  return (sourceType) => {
+    let model = models.get(sourceType);
+    if (model === undefined) {
+      model = resolveEnrichPolicy(sourceType).model;
+      models.set(sourceType, model);
+    }
+    return model;
+  };
 }
 
 /** The columns `toView` reads; also what the success `UPDATE` returns. */
@@ -219,6 +238,53 @@ function prepareRun(
 }
 
 /**
+ * Turns a forced tool-use result into the columns a successful enrichment writes (§2.3): the
+ * summary markdown, the index text and the tags, unless no tag survived filtering and the
+ * caller keeps the existing ones. Shared by the live run and the batch results.
+ * @param id - Article id (for the log)
+ * @param result - The tool input and stop reason, from `callClaudeTool` or a batch result
+ * @param options - Summary language, the tag vocabulary and whether an empty tag list leaves
+ *   `ai_tags` untouched
+ * @returns The columns to write
+ * @throws ExternalServiceError (502) when the response has no valid `record_enrichment` payload
+ */
+export function enrichmentColumns(
+  id: number,
+  result: ToolCallResult,
+  options: { language: string; vocabulary: Map<string, string>; keepTagsWhenEmpty: boolean },
+): Pick<Article, 'aiSummary' | 'aiIndex'> & Partial<Pick<Article, 'aiTags'>> {
+  if (result.stopReason !== 'tool_use') {
+    throw new ExternalServiceError(
+      'Claude API',
+      `Enrichment stopped with ${result.stopReason}`,
+      502,
+    );
+  }
+  if (result.input === null) {
+    throw new ExternalServiceError('Claude API', 'No record_enrichment tool call', 502);
+  }
+  const parsed = enrichmentResultSchema.safeParse(result.input);
+  if (!parsed.success) {
+    throw new ExternalServiceError(
+      'Claude API',
+      `Invalid enrichment payload: ${parsed.error.issues[0]?.message ?? 'unknown'}`,
+      502,
+    );
+  }
+
+  const tags = filterEnrichTags(parsed.data.tags, options.vocabulary);
+  if (tags.length === 0) {
+    logger.info({ event: 'enrich_tags_all_dropped', articleId: id }, 'No tag survived filtering');
+  }
+  const keepTags = tags.length === 0 && options.keepTagsWhenEmpty;
+  return {
+    aiSummary: formatSummaryMarkdown(parsed.data.summary, options.language),
+    ...(keepTags ? {} : { aiTags: JSON.stringify(tags) }),
+    aiIndex: formatIndexText(parsed.data.index),
+  };
+}
+
+/**
  * Enriches one article: summary, tags and concept index from one Claude call (§2.5, single
  * run). Everything that enriches goes through here: `enrichNow` (the route, `manual: true`)
  * and the live queue's workers (the hook and the sweep). Nothing is awaited before the run is
@@ -280,39 +346,21 @@ async function runEnrichment(input: RunInput): Promise<EnrichResult> {
       maxInputTokens: getNumberConfig('enrich_max_input_tokens', 1),
     });
 
-    const { input: payload, stopReason } = await callClaudeTool(
+    const result = await callClaudeTool(
       prepared.params,
       { feature: 'article_enrich', resourceType: 'article', resourceId: id },
       { timeoutMs: prepared.timeoutMs },
     );
-    if (stopReason !== 'tool_use') {
-      throw new ExternalServiceError('Claude API', `Enrichment stopped with ${stopReason}`, 502);
-    }
-    if (payload === null) {
-      throw new ExternalServiceError('Claude API', 'No record_enrichment tool call', 502);
-    }
-    const parsed = enrichmentResultSchema.safeParse(payload);
-    if (!parsed.success) {
-      throw new ExternalServiceError(
-        'Claude API',
-        `Invalid enrichment payload: ${parsed.error.issues[0]?.message ?? 'unknown'}`,
-        502,
-      );
-    }
-
-    const tags = filterEnrichTags(parsed.data.tags, vocabulary);
-    if (tags.length === 0) {
-      logger.info({ event: 'enrich_tags_all_dropped', articleId: id }, 'No tag survived filtering');
-    }
-    // Regenerate never wipes good tags: zero survivors keep the existing ai_tags.
-    const keepTags = tags.length === 0 && input.wasDone;
 
     updated = db
       .update(articles)
       .set({
-        aiSummary: formatSummaryMarkdown(parsed.data.summary, language),
-        ...(keepTags ? {} : { aiTags: JSON.stringify(tags) }),
-        aiIndex: formatIndexText(parsed.data.index),
+        // Regenerate never wipes good tags: zero survivors keep the existing ai_tags.
+        ...enrichmentColumns(id, result, {
+          language,
+          vocabulary,
+          keepTagsWhenEmpty: input.wasDone,
+        }),
         enrichStatus: 'done',
         enrichedAt: sql`(datetime('now'))`,
         enrichTruncated: prepared.truncated,

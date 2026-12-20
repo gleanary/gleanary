@@ -171,6 +171,15 @@ export const ENRICH_TOOL: EnrichToolDefinition = {
   },
 };
 
+/**
+ * Output tokens one enrichment call is expected to use, for cost estimates: the fixture
+ * response used about 400; a long summary with a bilingual index can pass 2,000 (§2.3).
+ */
+export const ENRICH_OUTPUT_TOKENS_ESTIMATE = { min: 300, max: 2000 } as const;
+
+/** Characters the system prompt and the tool definition add to every request's input. */
+const FIXED_INPUT_CHARS = ENRICH_PROMPT.length + JSON.stringify(ENRICH_TOOL).length;
+
 // --- Content selection, budget and truncation (§2.4) ---
 
 /**
@@ -199,6 +208,23 @@ export function selectEnrichContent(article: {
  */
 export function computeEnrichBudgetChars(contextWindow: number, maxInputTokens: number): number {
   return Math.min(Math.floor(contextWindow * CONTEXT_FRACTION), maxInputTokens) * CHARS_PER_TOKEN;
+}
+
+/**
+ * Rough input tokens of one enrichment request, for cost estimates: the content fitted to
+ * the model budget plus the fixed prompt and tool overhead.
+ * @param contentChars - Length of the article content
+ * @param model - Model API id (its context window sets the budget)
+ * @param maxInputTokens - The `enrich_max_input_tokens` setting
+ * @returns Estimated tokens
+ */
+export function estimateEnrichInputTokens(
+  contentChars: number,
+  model: string,
+  maxInputTokens: number,
+): number {
+  const budget = computeEnrichBudgetChars(getContextWindow(model), maxInputTokens);
+  return Math.ceil((Math.min(contentChars, budget) + FIXED_INPUT_CHARS) / CHARS_PER_TOKEN);
 }
 
 /** Result of fitting content into the input budget. */
@@ -294,7 +320,7 @@ export function buildEnrichUserMessage(input: EnrichMessageInput): string {
 }
 
 /**
- * The request params shared by the live call and (from Session 5) the batch path, so the two
+ * The request params shared by the live call and the batch path, so the two
  * can't drift: system prompt, forced tool choice, disabled thinking and the output ceiling.
  * Thinking is always disabled: Sonnet 5 thinks adaptively when the field is omitted, and
  * thinking tokens count against `max_tokens`.

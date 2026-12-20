@@ -23,6 +23,15 @@ vi.mock('@/lib/enrichment', async (importOriginal) => ({
   enqueueForEnrichment: mockEnqueue,
 }));
 
+const { mockSubmitDue, mockPoll } = vi.hoisted(() => ({
+  mockSubmitDue: vi.fn(),
+  mockPoll: vi.fn(),
+}));
+vi.mock('@/lib/enrichment-batch', () => ({
+  submitDueBatch: mockSubmitDue,
+  pollBatches: mockPoll,
+}));
+
 import { getTestArticle, insertTestArticle, insertTestSource } from './setup';
 import { clearSettingsCache, setSetting } from '@/lib/settings';
 import { logger } from '@/lib/logger';
@@ -61,6 +70,8 @@ function enqueuedIds(): number[] {
 describe('enrichment scheduler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockSubmitDue.mockResolvedValue(0);
+    mockPoll.mockResolvedValue(undefined);
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-test-dummy-key');
     vi.stubEnv('ENRICH_BACKGROUND_DISABLED', '');
     dbMock.setup();
@@ -169,27 +180,50 @@ describe('enrichment scheduler', () => {
       expect(mockSchedule).not.toHaveBeenCalled();
     });
 
-    it('a tick runs the auto sweep', async () => {
+    it('a tick runs the auto sweep, then the batch submit, then the batch poll', async () => {
       const id = seed().id;
       startEnrichmentScheduler();
       const tick = mockSchedule.mock.calls[0]![1] as () => Promise<void>;
       await tick();
       expect(enqueuedIds()).toEqual([id]);
+      expect(mockSubmitDue).toHaveBeenCalledTimes(1);
+      expect(mockPoll).toHaveBeenCalledTimes(1);
+      const order = [mockEnqueue, mockSubmitDue, mockPoll].map(
+        (mock) => mock.mock.invocationCallOrder[0]!,
+      );
+      expect(order).toEqual([...order].sort((a, b) => a - b));
     });
 
-    it('a tick that throws is logged, not rethrown', async () => {
+    it('a tick does nothing when ENRICH_BACKGROUND_DISABLED=true', async () => {
+      startEnrichmentScheduler();
+      vi.stubEnv('ENRICH_BACKGROUND_DISABLED', 'true');
+      seed();
+      const tick = mockSchedule.mock.calls[0]![1] as () => Promise<void>;
+      await tick();
+      expect(mockEnqueue).not.toHaveBeenCalled();
+      expect(mockSubmitDue).not.toHaveBeenCalled();
+      expect(mockPoll).not.toHaveBeenCalled();
+    });
+
+    it('a step that throws is logged with its name, not rethrown, and the next steps still run', async () => {
       const error = vi.spyOn(logger, 'error');
       mockEnqueue.mockImplementationOnce(() => {
         throw new Error('queue broke');
       });
+      mockSubmitDue.mockRejectedValueOnce(new Error('submit broke'));
       seed();
       startEnrichmentScheduler();
       const tick = mockSchedule.mock.calls[0]![1] as () => Promise<void>;
       await expect(tick()).resolves.toBeUndefined();
       expect(error).toHaveBeenCalledWith(
-        expect.objectContaining({ event: 'enrich_scheduler_error' }),
+        expect.objectContaining({ event: 'enrich_scheduler_error', step: 'sweep' }),
         expect.any(String),
       );
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_scheduler_error', step: 'batch_submit' }),
+        expect.any(String),
+      );
+      expect(mockPoll).toHaveBeenCalledTimes(1);
     });
 
     it('starting twice replaces the task, and stop destroys it', () => {

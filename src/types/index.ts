@@ -259,6 +259,19 @@ export interface EnrichResult {
 /** Response of `POST /api/articles/[id]/enrich`. */
 export type EnrichArticleResponse = EnrichResult;
 
+export const ENRICH_BACKFILL_SCOPES = ['missing', 'legacy', 'all'] as const;
+/** `missing`: none or failed; `legacy`: done with no `enriched_at`; `all`: everything with content. */
+export type EnrichBackfillScope = (typeof ENRICH_BACKFILL_SCOPES)[number];
+
+/** Response of POST /api/ai/enrich/backfill (docs/modules/article-enrichment.md §5). */
+export interface EnrichBackfillResponse {
+  articleCount: number;
+  /** Batch-discounted estimate from `estimateCost`. */
+  estimatedCostUsd: { min: number; max: number };
+  /** 0 on a dry run. */
+  submittedBatches: number;
+}
+
 /** Response of `GET /api/ai/enrich/status` (§5). Every count is a DB count by `enrich_status`. */
 export interface EnrichStatusResponse {
   queue: {
@@ -267,7 +280,7 @@ export interface EnrichStatusResponse {
   };
   /** `none` articles whose source resolves to `batch`, plus A1 overflow (`batched`, NULL batch id). */
   waitingForBatch: number;
-  /** The 10 most recent batches, newest first; empty until the batch path ships (Session 5). */
+  /** The 10 most recent batches, newest first. */
   batches: Array<Pick<AiBatch, 'id' | 'status' | 'requestCount' | 'submittedAt' | 'endedAt'>>;
   /** `failed` articles that reached the attempt cap: the sweep no longer retries them. */
   failed: number;

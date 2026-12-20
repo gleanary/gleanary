@@ -246,27 +246,9 @@ Generates a structured concept index and stores it in the article's `ai_index` c
 }
 ```
 
-#### `POST /api/ai/index/backfill` — Batch-generate indexes for all unindexed articles
+#### `POST /api/ai/index/backfill` — removed
 
-Processes articles where `ai_index IS NULL` in batches. Streams progress via SSE. Intended for one-time backfill of existing articles.
-
-```typescript
-// Request
-{
-  batchSize?: number;          // optional, default 10, max 50 — articles per batch
-  limit?: number;              // optional, max articles to process (default: all unindexed)
-}
-
-// SSE response stream
-event: progress
-data: { processed: number, total: number, current: string }  // current = article title
-
-event: error
-data: { articleId: number, title: string, error: string }     // non-fatal, continues
-
-event: done
-data: { indexed: number, skipped: number, errors: number }
-```
+Superseded by `POST /api/ai/enrich/backfill` (docs/modules/article-enrichment.md §5), which produces the concept index together with the summary and tags through the Batch API.
 
 #### Prompt for concept index generation
 
@@ -639,7 +621,7 @@ Each review card has an "Explore" button that links to `/chat/new?scope=article:
 ### Phase 1: Core chat (MVP)
 
 1. Schema migration: `chat_sessions`, `chat_messages`, `ai_index` column on `articles`, rebuild `articles_fts` to include `ai_index`
-2. Article concept index: `POST /api/ai/index` route, index generation prompt, auto-trigger after article parsing, `POST /api/ai/index/backfill` for existing articles
+2. Article concept index: `POST /api/ai/index` route, index generation prompt, auto-trigger after article parsing, `POST /api/ai/index/backfill` for existing articles (both the auto-trigger and the backfill route are now superseded by article enrichment)
 3. Retrieval pipeline: FTS5 search (now including concept index) → context assembly → Claude streaming
 4. API routes: `POST /api/chat`, `POST /api/chat/[id]`, `GET /api/chat`, `GET /api/chat/[id]`, `DELETE /api/chat/[id]`
 5. Chat UI: `/chat` list page, `/chat/[id]` conversation page

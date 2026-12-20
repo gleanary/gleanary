@@ -12,6 +12,7 @@ import {
   enrichCandidateWhere,
   isEnrichBackgroundDisabled,
 } from '@/lib/enrichment';
+import { pollBatches, submitDueBatch } from '@/lib/enrichment-batch';
 
 /** Articles the auto sweep queues per tick. */
 export const ENRICH_SWEEP_LIMIT = 50;
@@ -85,25 +86,41 @@ export function sweepAutoEnrichment(): number {
   return ids.length;
 }
 
+/** The tick's steps, in order (§2.5): auto sweep, batch submit, batch poll. */
+const TICK_STEPS: ReadonlyArray<[step: string, run: () => unknown]> = [
+  ['sweep', sweepAutoEnrichment],
+  ['batch_submit', submitDueBatch],
+  ['batch_poll', pollBatches],
+];
+
 /**
- * Starts (or restarts) the sweep every 5 minutes, without overlapping ticks.
+ * One scheduler tick: the auto sweep, then the batch submit, then the batch poll. A step that
+ * throws is logged (`enrich_scheduler_error` with the step name) and the next steps still
+ * run. Does nothing when `ENRICH_BACKGROUND_DISABLED=true`.
+ */
+export async function runEnrichmentTick(): Promise<void> {
+  if (isEnrichBackgroundDisabled()) return;
+  for (const [step, run] of TICK_STEPS) {
+    try {
+      await run();
+    } catch (error) {
+      logger.error(
+        { err: error, event: 'enrich_scheduler_error', step },
+        'Enrichment scheduler step failed',
+      );
+    }
+  }
+}
+
+/**
+ * Starts (or restarts) the tick every 5 minutes, without overlapping ticks.
  */
 export function startEnrichmentScheduler(): void {
   stopEnrichmentScheduler();
-  const task = cron.schedule(
-    SWEEP_CRON,
-    async () => {
-      try {
-        sweepAutoEnrichment();
-      } catch (error) {
-        logger.error(
-          { err: error, event: 'enrich_scheduler_error' },
-          'Enrichment scheduler tick failed',
-        );
-      }
-    },
-    { noOverlap: true, logger: cronLogger },
-  );
+  const task = cron.schedule(SWEEP_CRON, runEnrichmentTick, {
+    noOverlap: true,
+    logger: cronLogger,
+  });
   task.on('execution:overlap', () => {
     logger.debug({ event: 'enrich_scheduler_skip' }, 'Previous sweep still running, skipping');
   });
@@ -124,7 +141,7 @@ export function stopEnrichmentScheduler(): void {
 }
 
 /**
- * Initialises background enrichment at app startup: recovery, then the sweep. With
+ * Initialises background enrichment at app startup: recovery, then the tick. With
  * `ENRICH_BACKGROUND_DISABLED=true` neither runs.
  */
 export async function initEnrichmentScheduler(): Promise<void> {

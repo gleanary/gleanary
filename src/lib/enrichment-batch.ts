@@ -1,0 +1,650 @@
+import 'server-only';
+import { and, asc, eq, inArray, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import type Anthropic from '@anthropic-ai/sdk';
+import { db } from '@/db';
+import { aiBatches, articles, sources } from '@/db/schema';
+import { logger } from '@/lib/logger';
+import { getAnthropicClient, toolCallResultOf, usageOf } from '@/lib/ai';
+import { recordAiUsage } from '@/lib/ai-usage';
+import { ExternalServiceError } from '@/lib/errors';
+import { getConfig, getNumberConfig } from '@/lib/settings';
+import { getArticleTagVocabulary } from '@/lib/db-helpers';
+import {
+  BATCH_DISCOUNT,
+  BATCH_FEATURE,
+  estimateCost,
+  normalizeModelId,
+  type ModelId,
+} from '@/lib/pricing';
+import {
+  ENRICH_MAX_ATTEMPTS,
+  ENRICH_OUTPUT_TOKENS_ESTIMATE,
+  ENRICH_TOOL_NAME,
+  estimateEnrichInputTokens,
+  normalizeTagName,
+  prepareEnrichRequest,
+  sourceTypesWithMode,
+} from '@/lib/enrichment-core';
+import { parseAiTags } from '@/lib/text-utils';
+import { enrichCandidateWhere, enrichModelResolver, enrichmentColumns } from '@/lib/enrichment';
+import type { AiBatch, EnrichBackfillScope, SourceType } from '@/types';
+
+/**
+ * The batch path of article enrichment (docs/modules/article-enrichment.md §2.5, "Batch
+ * path"): submit through the Anthropic Message Batches API, poll, apply the results. The
+ * scheduler tick calls `submitDueBatch` and `pollBatches`; the backfill route calls
+ * `submitBatch` directly.
+ */
+
+/** Articles per batch request (and per tick): anything left over goes in the next tick. */
+export const BATCH_MAX_REQUESTS = 500;
+/** A batch still `in_progress` this long after submit is failed; Anthropic expires at 24 h. */
+export const BATCH_STUCK_HOURS = 48;
+/** Anthropic keeps batch results this long; an unprocessed batch past it is failed. */
+export const BATCH_RESULTS_RETENTION_DAYS = 29;
+
+const CUSTOM_ID_PATTERN = /^article-(\d+)$/;
+
+/**
+ * The content an enrichment request carries, selected in SQL as `selectEnrichContent` does
+ * in JS: `content_markdown`, else `content_text`, the first that is non-blank, trimmed; NULL
+ * when both are blank.
+ */
+const ENRICH_CONTENT_SQL = sql`coalesce(nullif(trim(${articles.contentMarkdown}, ' \t\r\n'), ''), nullif(trim(${articles.contentText}, ' \t\r\n'), ''))`;
+
+type BatchRequest = Anthropic.Messages.BatchCreateParams.Request;
+type BatchResult = Anthropic.Messages.MessageBatchIndividualResponse;
+
+/** Outcome of `submitBatch`. */
+export interface SubmitBatchResult {
+  /** The `ai_batches` row id, or null when nothing was submitted. */
+  batchId: number | null;
+  /** Requests in the batch. */
+  submitted: number;
+  /** Articles left out because they have no content (marked `failed`, attempts capped). */
+  skipped: number;
+}
+
+/**
+ * Status an article released by the batch path goes back to: `done` when it already has a
+ * summary (a backfill over `legacy` or `all` articles, or an article enriched by the old
+ * Generate button), as the live path's failure branch and startup recovery do; `none`
+ * otherwise.
+ */
+const RELEASED_STATUS_SQL = sql`case when ${articles.aiSummary} is not null and trim(${articles.aiSummary}) != '' then 'done' else 'none' end`;
+
+/** An article may be (re)stamped `batched` only while nothing else is enriching it. */
+const SUBMITTABLE_SQL = and(
+  notInArray(articles.enrichStatus, ['queued', 'running']),
+  or(ne(articles.enrichStatus, 'batched'), isNull(articles.enrichBatchId)),
+)!;
+
+/** `WHERE` on `articles`: still waiting for the result of batch `batchId`. */
+function batchedIn(batchId: number): SQL {
+  return and(eq(articles.enrichStatus, 'batched'), eq(articles.enrichBatchId, batchId))!;
+}
+
+/**
+ * The articles the scheduler's batch submit picks up: `none` articles (under the attempt cap,
+ * not pending review) whose source resolves to `batch`, plus the A1 overflow (`batched` with
+ * a NULL batch id).
+ * @returns The `WHERE` predicate on `articles`
+ */
+export function batchCandidateWhere(): SQL {
+  return or(
+    enrichCandidateWhere(sourceTypesWithMode(getConfig, 'batch'), ['none']),
+    and(eq(articles.enrichStatus, 'batched'), isNull(articles.enrichBatchId)),
+  )!;
+}
+
+/**
+ * Submits one Message Batch for `ids`: one request per article with `custom_id`
+ * `article-{id}`, the article's own model (resolved per source type) and the same prompt and
+ * tool as a live call. The `ai_batches` row and the articles' `batched` status, batch id and
+ * truncation flag are written in one transaction once the API has accepted the batch; a
+ * create failure leaves every article as it was. An article with no content is marked
+ * `failed` with the attempt cap and left out.
+ * @param ids - At most `BATCH_MAX_REQUESTS` article ids
+ * @param options - `manual` (the backfill) resets the attempt count
+ * @returns The batch row id and the request counts
+ * @throws ExternalServiceError (503) when no API key is configured or the API refused the batch
+ */
+export async function submitBatch(
+  ids: number[],
+  options: { manual?: boolean } = {},
+): Promise<SubmitBatchResult> {
+  if (ids.length > BATCH_MAX_REQUESTS) {
+    throw new Error(`submitBatch: at most ${BATCH_MAX_REQUESTS} articles per batch`);
+  }
+  if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0 };
+  const client = getAnthropicClient();
+
+  const rows = db
+    .select({
+      id: articles.id,
+      title: articles.title,
+      author: articles.author,
+      siteName: articles.siteName,
+      content: sql<string | null>`${ENRICH_CONTENT_SQL}`,
+      sourceType: sources.type,
+    })
+    .from(articles)
+    .innerJoin(sources, eq(sources.id, articles.sourceId))
+    .where(inArray(articles.id, ids))
+    .all();
+
+  const language = getConfig('enrich_language') || 'en';
+  const maxInputTokens = getNumberConfig('enrich_max_input_tokens', 1);
+  // One vocabulary aggregate for the whole batch (the live path runs one per article).
+  const vocabulary = getArticleTagVocabulary(ids);
+  const modelOf = enrichModelResolver();
+  const requests: BatchRequest[] = [];
+  const truncated: number[] = [];
+  const kept: number[] = [];
+  const empty: number[] = [];
+  for (const row of rows) {
+    if (row.content === null) {
+      empty.push(row.id);
+      continue;
+    }
+    const prepared = prepareEnrichRequest(row, {
+      sourceType: row.sourceType,
+      model: modelOf(row.sourceType),
+      language,
+      vocabulary,
+      content: row.content,
+      maxInputTokens,
+    });
+    requests.push({ custom_id: `article-${row.id}`, params: prepared.params });
+    (prepared.truncated ? truncated : kept).push(row.id);
+  }
+
+  if (empty.length > 0) {
+    // As the live path's step 6: never retried by the sweep.
+    db.update(articles)
+      .set({ enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS })
+      .where(inArray(articles.id, empty))
+      .run();
+    logger.info(
+      { event: 'enrich_batch_no_content', count: empty.length },
+      'Articles without content left out of the batch',
+    );
+  }
+  if (requests.length === 0) return { batchId: null, submitted: 0, skipped: empty.length };
+
+  let batch: Anthropic.Messages.MessageBatch;
+  try {
+    batch = await client.messages.batches.create({ requests });
+  } catch (error) {
+    logger.warn(
+      { err: error, event: 'enrich_batch_submit_failed', count: requests.length },
+      'Enrichment batch could not be submitted',
+    );
+    throw new ExternalServiceError(
+      'Claude API',
+      error instanceof Error ? error.message : 'Batch submission failed',
+    );
+  }
+
+  const batchId = db.transaction((tx) => {
+    const { id } = tx
+      .insert(aiBatches)
+      .values({
+        anthropicBatchId: batch.id,
+        status: 'in_progress',
+        requestCount: requests.length,
+      })
+      .returning({ id: aiBatches.id })
+      .get()!;
+    let stamped = 0;
+    for (const [list, enrichTruncated] of [
+      [kept, false],
+      [truncated, true],
+    ] as const) {
+      if (list.length === 0) continue;
+      // The create call was awaited: an article the sweep or the reader took in the
+      // meantime is left to that live run, and its batch result will count as stale.
+      stamped += tx
+        .update(articles)
+        .set({
+          enrichStatus: 'batched',
+          enrichBatchId: id,
+          enrichTruncated,
+          ...(options.manual && { enrichAttempts: 0 }),
+        })
+        .where(and(inArray(articles.id, list), SUBMITTABLE_SQL))
+        .run().changes;
+    }
+    return { id, moved: requests.length - stamped };
+  });
+  if (batchId.moved > 0) {
+    logger.info(
+      { event: 'enrich_batch_moved', batchId: batchId.id, count: batchId.moved },
+      'Articles taken by a live run while the batch was being created',
+    );
+  }
+  logger.info(
+    {
+      event: 'enrich_batch_submitted',
+      batchId: batchId.id,
+      anthropicBatchId: batch.id,
+      count: requests.length,
+      skipped: empty.length,
+    },
+    'Enrichment batch submitted',
+  );
+  return { batchId: batchId.id, submitted: requests.length, skipped: empty.length };
+}
+
+/** Outcome of `submitBatches`. */
+export interface SubmitBatchesResult {
+  /** Batches created. */
+  batches: number;
+  submitted: number;
+  skipped: number;
+}
+
+/**
+ * Submits any number of articles, `BATCH_MAX_REQUESTS` per batch, one `submitBatch` after
+ * the other (the backfill). A submit failure propagates after the batches already accepted.
+ * @param ids - Article ids
+ * @param options - As `submitBatch`
+ * @returns The number of batches created and the request counts
+ */
+export async function submitBatches(
+  ids: number[],
+  options: { manual?: boolean } = {},
+): Promise<SubmitBatchesResult> {
+  const total: SubmitBatchesResult = { batches: 0, submitted: 0, skipped: 0 };
+  for (let i = 0; i < ids.length; i += BATCH_MAX_REQUESTS) {
+    const result = await submitBatch(ids.slice(i, i + BATCH_MAX_REQUESTS), options);
+    if (result.batchId !== null) total.batches += 1;
+    total.submitted += result.submitted;
+    total.skipped += result.skipped;
+  }
+  return total;
+}
+
+/**
+ * The scheduler's batch submit step (§2.5): submits the waiting candidates when there are at
+ * least `enrich_batch_min_articles`, or the oldest one is older than
+ * `enrich_batch_max_age_days`, or an A1 overflow article waits. At most `BATCH_MAX_REQUESTS`
+ * per tick, oldest first. Does nothing without an API key.
+ * @returns The number of articles submitted
+ */
+export async function submitDueBatch(): Promise<number> {
+  if (!getConfig('anthropic_api_key')) return 0;
+  const where = batchCandidateWhere();
+  const maxAgeDays = getNumberConfig('enrich_batch_max_age_days', 1);
+  const stats = db
+    .select({
+      count: sql<number>`count(*)`,
+      overflow: sql<number>`sum(case when ${articles.enrichStatus} = 'batched' then 1 else 0 end)`,
+      aged: sql<number>`min(${articles.savedAt}) < datetime('now', ${`-${maxAgeDays} days`})`,
+    })
+    .from(articles)
+    .where(where)
+    .get()!;
+  const due =
+    stats.count >= getNumberConfig('enrich_batch_min_articles', 1) ||
+    (stats.overflow ?? 0) > 0 ||
+    stats.aged === 1;
+  if (!due) return 0;
+
+  const ids = db
+    .select({ id: articles.id })
+    .from(articles)
+    .where(where)
+    .orderBy(asc(articles.savedAt), asc(articles.id))
+    .limit(BATCH_MAX_REQUESTS)
+    .all()
+    .map((row) => row.id);
+  return (await submitBatch(ids)).submitted;
+}
+
+/** Marks a batch `failed` and releases its waiting articles (`RELEASED_STATUS_SQL`, attempts unchanged). */
+function failBatch(batch: AiBatch, reason: string): void {
+  const reset = db.transaction((tx) => {
+    tx.update(aiBatches)
+      .set({ status: 'failed', error: reason, endedAt: batch.endedAt ?? sql`(datetime('now'))` })
+      .where(eq(aiBatches.id, batch.id))
+      .run();
+    return tx
+      .update(articles)
+      .set({ enrichStatus: RELEASED_STATUS_SQL })
+      .where(batchedIn(batch.id))
+      .run().changes;
+  });
+  logger.warn(
+    {
+      event: 'enrich_batch_failed',
+      batchId: batch.id,
+      anthropicBatchId: batch.anthropicBatchId,
+      reason,
+      reset,
+    },
+    'Enrichment batch failed',
+  );
+}
+
+/** Fails batches stuck `in_progress` past `BATCH_STUCK_HOURS`, or unprocessed past retention. */
+function expireBatches(): void {
+  const stuckSince = sql`datetime('now', ${`-${BATCH_STUCK_HOURS} hours`})`;
+  const retainedSince = sql`datetime('now', ${`-${BATCH_RESULTS_RETENTION_DAYS} days`})`;
+  const expired = db
+    .select()
+    .from(aiBatches)
+    .where(
+      or(
+        and(eq(aiBatches.status, 'in_progress'), lt(aiBatches.submittedAt, stuckSince)),
+        and(eq(aiBatches.status, 'ended'), lt(aiBatches.submittedAt, retainedSince)),
+      ),
+    )
+    .all();
+  for (const batch of expired) {
+    failBatch(
+      batch,
+      batch.status === 'in_progress'
+        ? `Still in progress after ${BATCH_STUCK_HOURS} hours`
+        : `Results not processed within ${BATCH_RESULTS_RETENTION_DAYS} days`,
+    );
+  }
+}
+
+/** Counters of one batch's results, for the log. */
+interface ApplyTally {
+  done: number;
+  failed: number;
+  stale: number;
+  unknown: number;
+}
+
+interface ApplyContext {
+  batch: AiBatch;
+  language: string;
+  /** One aggregate for the batch, extended with the tags each applied result writes. */
+  vocabulary: Map<string, string>;
+  tally: ApplyTally;
+}
+
+/**
+ * Releases an article whose request failed, if it still waits for this batch: back to `none`
+ * with one more attempt, or to `done` with its attempts unchanged when it already has a
+ * summary (`RELEASED_STATUS_SQL`).
+ */
+function bounceArticle(ctx: ApplyContext, id: number, reason: string, err?: unknown): void {
+  const changes = db
+    .update(articles)
+    .set({
+      enrichStatus: RELEASED_STATUS_SQL,
+      enrichAttempts: sql`case when ${RELEASED_STATUS_SQL} = 'done' then ${articles.enrichAttempts} else ${articles.enrichAttempts} + 1 end`,
+    })
+    .where(and(eq(articles.id, id), batchedIn(ctx.batch.id)))
+    .run().changes;
+  if (changes === 0) {
+    ctx.tally.stale += 1;
+    return;
+  }
+  ctx.tally.failed += 1;
+  logger.warn(
+    { err, event: 'enrich_batch_request_failed', articleId: id, batchId: ctx.batch.id, reason },
+    'Batch request failed; article released',
+  );
+}
+
+/**
+ * Applies one result line. A succeeded request is recorded in `ai_usage` whatever happens to
+ * the article (it was paid for), then written only if the article is still `batched` with this
+ * batch id; otherwise it is logged as `enrich_batch_result_stale` (enriched live in the
+ * meantime, resubmitted, or deleted). Errored, expired and canceled requests, and succeeded
+ * ones without a valid payload, send the article back to `none` with one more attempt.
+ */
+function applyResult(ctx: ApplyContext, item: BatchResult): void {
+  const match = CUSTOM_ID_PATTERN.exec(item.custom_id);
+  if (!match) {
+    ctx.tally.unknown += 1;
+    logger.warn(
+      { event: 'enrich_batch_result_unknown', batchId: ctx.batch.id, customId: item.custom_id },
+      'Batch result with an unknown custom_id',
+    );
+    return;
+  }
+  const id = Number(match[1]);
+  const { result } = item;
+  if (result.type !== 'succeeded') {
+    bounceArticle(
+      ctx,
+      id,
+      `Request ${result.type}`,
+      result.type === 'errored' ? result.error : undefined,
+    );
+    return;
+  }
+
+  const { message } = result;
+  recordAiUsage(
+    {
+      feature: BATCH_FEATURE,
+      runId: ctx.batch.anthropicBatchId,
+      resourceType: 'article',
+      resourceId: id,
+    },
+    usageOf(message.model, message.usage),
+  );
+  let columns: ReturnType<typeof enrichmentColumns>;
+  try {
+    columns = enrichmentColumns(id, toolCallResultOf(message, ENRICH_TOOL_NAME), {
+      language: ctx.language,
+      vocabulary: ctx.vocabulary,
+      keepTagsWhenEmpty: true,
+    });
+  } catch (error) {
+    bounceArticle(ctx, id, 'Invalid enrichment payload', error);
+    return;
+  }
+  const changes = db
+    .update(articles)
+    .set({
+      ...columns,
+      enrichStatus: 'done',
+      enrichedAt: sql`(datetime('now'))`,
+      enrichAttempts: 0,
+    })
+    .where(and(eq(articles.id, id), batchedIn(ctx.batch.id)))
+    .run().changes;
+  if (changes === 0) {
+    ctx.tally.stale += 1;
+    logger.info(
+      { event: 'enrich_batch_result_stale', articleId: id, batchId: ctx.batch.id },
+      'Batch result for an article no longer waiting for it',
+    );
+    return;
+  }
+  ctx.tally.done += 1;
+  // Later results in this batch prefer the spellings written by earlier ones.
+  for (const tag of parseAiTags(columns.aiTags ?? null)) {
+    const key = normalizeTagName(tag);
+    if (!ctx.vocabulary.has(key)) ctx.vocabulary.set(key, tag);
+  }
+}
+
+/**
+ * Retrieves one open batch; once Anthropic reports it ended, records the counts, streams the
+ * results and applies them in one transaction with the `processed` mark, so a batch is
+ * applied whole or not at all. A failure while streaming leaves the row `ended` for the next
+ * tick (applying is idempotent through the batch-id guard).
+ */
+async function processBatch(batch: AiBatch): Promise<void> {
+  const client = getAnthropicClient();
+  const remote = await client.messages.batches.retrieve(batch.anthropicBatchId);
+  if (remote.processing_status !== 'ended') return;
+
+  if (batch.status === 'in_progress') {
+    const counts = remote.request_counts;
+    db.update(aiBatches)
+      .set({
+        status: 'ended',
+        endedAt: sql`(datetime('now'))`,
+        succeededCount: counts.succeeded,
+        erroredCount: counts.errored + counts.expired + counts.canceled,
+      })
+      .where(eq(aiBatches.id, batch.id))
+      .run();
+  }
+
+  const results: BatchResult[] = [];
+  for await (const item of await client.messages.batches.results(batch.anthropicBatchId)) {
+    results.push(item);
+  }
+
+  const waiting = db
+    .select({ id: articles.id })
+    .from(articles)
+    .where(batchedIn(batch.id))
+    .all()
+    .map((row) => row.id);
+  const ctx: ApplyContext = {
+    batch,
+    language: getConfig('enrich_language') || 'en',
+    vocabulary: getArticleTagVocabulary(waiting),
+    tally: { done: 0, failed: 0, stale: 0, unknown: 0 },
+  };
+  db.transaction((tx) => {
+    for (const item of results) applyResult(ctx, item);
+    tx.update(aiBatches)
+      .set({ status: 'processed', processedAt: sql`(datetime('now'))` })
+      .where(eq(aiBatches.id, batch.id))
+      .run();
+  });
+  logger.info(
+    {
+      event: 'enrich_batch_processed',
+      batchId: batch.id,
+      anthropicBatchId: batch.anthropicBatchId,
+      ...ctx.tally,
+    },
+    'Enrichment batch processed',
+  );
+}
+
+/**
+ * The scheduler's batch poll step (§2.5): fails expired batches, then retrieves every open
+ * one and applies the results of those that ended. A failing batch is logged and the others
+ * are still polled. Does nothing without an API key.
+ */
+export async function pollBatches(): Promise<void> {
+  if (!getConfig('anthropic_api_key')) return;
+  expireBatches();
+  const open = db
+    .select()
+    .from(aiBatches)
+    .where(inArray(aiBatches.status, ['in_progress', 'ended']))
+    .orderBy(asc(aiBatches.id))
+    .all();
+  for (const batch of open) {
+    try {
+      await processBatch(batch);
+    } catch (error) {
+      logger.warn(
+        {
+          err: error,
+          event: 'enrich_batch_poll_failed',
+          batchId: batch.id,
+          anthropicBatchId: batch.anthropicBatchId,
+        },
+        'Enrichment batch poll failed',
+      );
+    }
+  }
+}
+
+// --- Backfill (POST /api/ai/enrich/backfill, §5) ---
+
+/** An article the backfill would submit, with what the estimate needs. */
+export interface BackfillCandidate {
+  id: number;
+  /** Model API id resolved from the source's policy. */
+  model: string;
+  /** Length of the content the request would carry before truncation. */
+  contentChars: number;
+}
+
+/**
+ * Selects the articles a backfill of `scope` would submit: with content, not `queued`,
+ * `running` or `batched`, not pending review, from `sourceTypes` when given. `missing` is
+ * `none` or `failed` whatever the attempt count; `legacy` is `done` with no `enriched_at`;
+ * `all` is every status.
+ * @param scope - The backfill scope
+ * @param sourceTypes - Source types to include (default: all)
+ * @returns The candidates with their model and content length, by id
+ */
+export function selectBackfillArticles(
+  scope: EnrichBackfillScope,
+  sourceTypes?: SourceType[],
+): BackfillCandidate[] {
+  const scopeWhere: Record<EnrichBackfillScope, SQL | undefined> = {
+    missing: inArray(articles.enrichStatus, ['none', 'failed']),
+    legacy: and(eq(articles.enrichStatus, 'done'), isNull(articles.enrichedAt)),
+    all: undefined,
+  };
+  const modelOf = enrichModelResolver();
+  return db
+    .select({
+      id: articles.id,
+      sourceType: sources.type,
+      // Never the content itself: a dry run over the whole library stays cheap.
+      contentChars: sql<number>`coalesce(length(${ENRICH_CONTENT_SQL}), 0)`,
+    })
+    .from(articles)
+    .innerJoin(sources, eq(sources.id, articles.sourceId))
+    .where(
+      and(
+        scopeWhere[scope],
+        notInArray(articles.enrichStatus, ['queued', 'running', 'batched']),
+        ne(articles.status, 'pending_review'),
+        sourceTypes ? inArray(sources.type, sourceTypes) : undefined,
+      ),
+    )
+    .orderBy(asc(articles.id))
+    .all()
+    .filter((row) => row.contentChars > 0)
+    .map((row) => ({ id: row.id, model: modelOf(row.sourceType), contentChars: row.contentChars }));
+}
+
+/**
+ * Batch-discounted cost estimate of enriching `candidates`, one `estimateCost` per model.
+ * @param candidates - From `selectBackfillArticles`
+ * @returns The min and max in USD
+ */
+export function estimateBackfillCost(candidates: BackfillCandidate[]): {
+  min: number;
+  max: number;
+} {
+  const maxInputTokens = getNumberConfig('enrich_max_input_tokens', 1);
+  const perModel = new Map<string, { count: number; inputTokens: number }>();
+  for (const candidate of candidates) {
+    const entry = perModel.get(candidate.model) ?? { count: 0, inputTokens: 0 };
+    entry.count += 1;
+    entry.inputTokens += estimateEnrichInputTokens(
+      candidate.contentChars,
+      candidate.model,
+      maxInputTokens,
+    );
+    perModel.set(candidate.model, entry);
+  }
+  let min = 0;
+  let max = 0;
+  for (const [model, { count, inputTokens }] of perModel) {
+    const estimate = estimateCost({
+      model: normalizeModelId(model) as ModelId,
+      maxInputTokens: inputTokens,
+      minOutputTokens: count * ENRICH_OUTPUT_TOKENS_ESTIMATE.min,
+      maxOutputTokens: count * ENRICH_OUTPUT_TOKENS_ESTIMATE.max,
+      maxWebSearches: 0,
+      discount: BATCH_DISCOUNT,
+    });
+    min += estimate.minUsd;
+    max += estimate.maxUsd;
+  }
+  return { min, max };
+}
