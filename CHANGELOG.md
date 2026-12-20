@@ -103,7 +103,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
-- **`npm audit --audit-level=high` is clean again**: lockfile-only bumps of three transitive packages, `cross-spawn` 7.0.6 → 7.1.2 (critical, Windows `cmd.exe` argument injection; via eslint and shadcn), `vite` 8.3.4 → 8.4.4 (critical, dev-server RCE; via vitest and msw, pulls `rolldown` 1.5) and `dompurify` 3.4.17 → 3.5.1 (high, `SAFE_FOR_TEMPLATES` bypass; via `isomorphic-dompurify`). Moderate advisories are unchanged.
+- **`npm audit --audit-level=high` is clean again**: lockfile-only bumps of three transitive packages, `cross-spawn` 7.0.6 → 7.1.2 (critical, Windows `cmd.exe` argument injection; via eslint and shadcn), `vite` 8.3.4 → 8.4.4 (critical, dev-server RCE; via vitest and msw, pulls `rolldown` 1.5) and `dompurify` 3.4.17 → 3.5.1 (high, `SAFE_FOR_TEMPLATES` bypass; via `isomorphic-dompurify`). Moderates: `next` 16.4.3 → 16.4.6 (patch; `use cache`, image-optimizer and Edge advisories, none of which Gleanary uses) and in-range bumps of `css-what`, `minimatch`, `semver` and `typescript-eslint`. The only advisory left is drizzle-kit's dev-only esbuild chain (see `TECH_DEBT.md`).
 - **`npm audit fix` (non-breaking)**: 33 → 13 advisories. Clears the critical `proxy-addr` and every runtime-path advisory: `dompurify` 3.4.17, `mailparser` 3.9.47 (now on `nodemailer` 10), `katex` 0.18.10, plus `@modelcontextprotocol/sdk`, `hono`, `js-yaml`, `fast-uri`, `@xmldom/xmldom`, `qs` and others. The 13 left are dev-only CLI chains with no patched release (see `TECH_DEBT.md`).
 
 ### Fixed
