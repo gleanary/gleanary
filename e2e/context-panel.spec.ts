@@ -461,6 +461,10 @@ test.describe(
       await sheetTrigger(page).tap();
       await expect(sheet(page)).toBeVisible();
       await expect(sheetTrigger(page)).toHaveAttribute('aria-expanded', 'true');
+      // `toBeVisible` passes while the sheet is still sliding in from below the viewport
+      // (250ms, no fill mode), so a bounding box read now would put touch points off the
+      // body. Wait until the sheet is at rest.
+      await expect(sheet(page)).toHaveCSS('transform', 'none');
     }
 
     /** Makes the sheet body overflow so it can scroll (the v1 placeholder content is short). */
