@@ -396,10 +396,10 @@ test.describe('Context panel (desktop side sheet)', () => {
   }
 
   /**
-   * Stubs `POST /api/articles/[id]/enrich` in the browser. The live queue is off under
-   * Playwright (ENRICH_BACKGROUND_DISABLED, see playwright.config.ts), so the panel is
-   * driven through this route only; nothing here can reach Anthropic. Each call takes the
-   * next response from `responses` and records its parsed body.
+   * Stubs `POST /api/articles/[id]/enrich` in the browser. The live queue and the on-open
+   * trigger are off under Playwright (ENRICH_BACKGROUND_DISABLED, see playwright.config.ts),
+   * so the panel is driven through this route only; nothing here can reach Anthropic. Each
+   * call takes the next response from `responses` and records its parsed body.
    */
   async function stubEnrich(
     page: Page,
@@ -452,7 +452,12 @@ test.describe('Context panel (desktop side sheet)', () => {
     }
   }
 
-  test('an unenriched RSS article shows Generating…, then the summary and tags, without a reload', async ({
+  /** Clicks Generate: the on-open trigger is off under ENRICH_BACKGROUND_DISABLED. */
+  async function generate(page: Page) {
+    await summarySection(page).getByRole('button', { name: 'Generate' }).click();
+  }
+
+  test('Generate on an unenriched RSS article shows Generating…, then the summary and tags, without a reload', async ({
     page,
   }) => {
     const feedRes = await page.request.post('/api/sources', {
@@ -482,6 +487,7 @@ test.describe('Context panel (desktop side sheet)', () => {
       await openReader(page, id);
       await page.evaluate(() => ((window as { __noReload?: boolean }).__noReload = true));
       await openPanelWithAi(page);
+      await generate(page);
 
       await expect(summarySection(page).getByRole('status')).toHaveText(/Generating…/);
       await expect(tagsSection(page).getByRole('status')).toHaveText(/Generating…/);
@@ -509,6 +515,7 @@ test.describe('Context panel (desktop side sheet)', () => {
     ]);
     await openReader(page, id);
     await openPanelWithAi(page);
+    await generate(page);
     await expect(summarySection(page).getByTestId('panel-text-block')).toHaveText('First summary.');
 
     const regenerate = summarySection(page).getByRole('button', {
@@ -531,6 +538,7 @@ test.describe('Context panel (desktop side sheet)', () => {
     ]);
     await openReader(page, id);
     await openPanelWithAi(page);
+    await generate(page);
 
     await expect(summarySection(page).getByTestId('panel-text-block')).toHaveText(
       'Only the first part.',

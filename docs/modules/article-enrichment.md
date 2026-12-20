@@ -41,7 +41,7 @@ It ships with two prerequisites from the same design discussion:
 ### Additions made while writing the spec (flagged for review)
 
 - **A1 — Bulk guard.** If one ingestion run (one Readwise sync, one feed's poll, one newsletter poll or one sender approval; §2.5) creates more than `enrich_bulk_threshold` articles (default 25) whose source is set to `auto`, those articles go to the batch path instead of the live queue. Without this, a first Readwise sync of 2,000 documents would make 2,000 full-price Sonnet calls (about $45).
-- **A2 — Opening an article always enriches it,** whatever its source's policy, if it isn't enriched yet. This also covers an article that is waiting in a batch, so the three policies only differ in what happens _before_ the article is opened. **Exception:** articles with `status = 'pending_review'` (newsletters from a sender not yet approved) are never enriched on open, even though the reader can display them (§7, edge case 4).
+- **A2 — Opening an article always enriches it,** whatever its source's policy, if it isn't enriched yet (no summary; a summarized article a backfill re-stamped `batched` keeps its summary until the batch result lands). This also covers an article that is waiting in a batch, so the three policies only differ in what happens _before_ the article is opened. **Exception:** articles with `status = 'pending_review'` (newsletters from a sender not yet approved) are never enriched on open, even though the reader can display them (§7, edge case 4).
 
 ---
 
@@ -271,7 +271,7 @@ For each id the hook resolves the mode with `resolveEnrichMode(getConfig, type)`
 
 The hook never throws into the ingestion path. Errors are logged.
 
-**Background switch (decided 2026-11-10).** With the env var `ENRICH_BACKGROUND_DISABLED=true`, the hook and the scheduler (recovery included) do nothing; `POST /api/articles/[id]/enrich` still works. `playwright.config.ts` sets it in the web server env for every run, local and CI. Without it, a local run with a real key pays for a Sonnet call per fixture article (the dev DB is mostly E2E fixtures saved "now", so the sweep takes them too), and in CI (dummy key, closed port) every created article fails three times in the background while specs run. It is read from `process.env`, never stored as a setting. Document it in `.env.example` and `README.md`.
+**Background switch (decided 2026-11-10).** With the env var `ENRICH_BACKGROUND_DISABLED=true`, the hook, the scheduler (recovery included) and the reader's on-open trigger (Session 6: the page passes `enrichOnOpen={false}` to `ArticleProvider`) do nothing; `POST /api/articles/[id]/enrich` still works, so Generate and Regenerate do. `playwright.config.ts` sets it in the web server env for every run, local and CI. Without it, a local run with a real key pays for a Sonnet call per fixture article (the dev DB is mostly E2E fixtures saved "now", so the sweep takes them too), and in CI (dummy key, closed port) every created article fails three times in the background while specs run. It is read from `process.env`, never stored as a setting. Document it in `.env.example` and `README.md`.
 
 **Single run (Session 3).** `enrichArticle(id, { force = false, manual = false })` in `src/lib/enrichment.ts` is the one function that enriches an article. Everything else calls it: the route (with `manual: true`), the queue and the sweep. It returns `Promise<EnrichResult>`, with `EnrichResult = { article: EnrichedArticleView; cached: boolean }` (`EnrichedArticleView` is the `article` object of the §5 response, and the route's `EnrichArticleResponse` is an alias of `EnrichResult`, not a second definition; the types live in `src/types/index.ts`, next to `ENRICH_STATUSES` and `EnrichStatus`. The schema enum in §4.2 is a literal copy, not an import: `src/db/schema.ts` imports nothing from `@/types`, the same pattern as `ai_usage.feature`. A unit test asserts the two lists are equal).
 
@@ -320,7 +320,7 @@ Then it uses `node-cron` every 5 minutes with `noOverlap: true`. Each tick runs,
 - **Submit failure** (network error, 4xx/5xx): articles stay as they were (`none`, or `batched` with a NULL batch id for A1 overflow), the error is logged, and the next tick retries.
 - **Results unavailable** (an `ended` batch submitted more than 29 days ago) or a batch stuck `in_progress` for more than 48 h after submit: mark it `failed` (with the reason in `error`) and release its `batched` articles (`none`, or `done` when they already have a summary), attempts unchanged.
 
-**Lazy / on open (A2).** When the reader mounts with `aiAvailable`, `enrichStatus ∈ {none, queued, batched}` and the article's `status !== 'pending_review'`, `ArticleProvider` calls `POST /api/articles/[id]/enrich` once and shows "Generating…" in the summary and tags sections. `failed` is not retried automatically; the panel shows Retry.
+**Lazy / on open (A2).** When the reader mounts with `enrichOnOpen` (the page passes `aiAvailable`, unless `ENRICH_BACKGROUND_DISABLED` is set), `enrichStatus ∈ {none, queued, batched}`, no summary yet and the article's `status !== 'pending_review'`, `ArticleProvider` calls `POST /api/articles/[id]/enrich` once and shows "Generating…" in the summary and tags sections. `failed` is not retried automatically; the panel shows Retry.
 
 ---
 
@@ -742,14 +742,14 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 - Deduplication: two concurrent `POST /enrich` → one Claude call (Session 3, through `inFlight`); a `POST /enrich` for a queued article removes it from the queue and runs it once (Session 4, `enrichNow`).
 - Sweep: respects attempts < 3 and the 14-day window, and does nothing without an API key; recovery (at init, before the cron) resets `queued`/`running` to `none`, or to `done` when the article has a summary, and leaves `batched` alone.
 - Queue (Session 4): a worker whose `enrichArticle` rejects before step 8 (no API key) leaves the article `none` with attempts unchanged; enqueuing the same id twice runs it once; two module instances (`vi.resetModules()`) share the queue and `inFlight`; `enrichNow` on a `failed` article resets attempts (`manual: true`). Tests await background runs with `drainEnrichQueue()`.
-- Background switch: with `ENRICH_BACKGROUND_DISABLED=true` the hook enqueues nothing and the scheduler does not start, and `POST /enrich` still works.
+- Background switch: with `ENRICH_BACKGROUND_DISABLED=true` the hook enqueues nothing, the scheduler does not start and the reader page turns the on-open trigger off, and `POST /enrich` still works.
 - `GET /api/ai/enrich/status` (Session 4): the counts match the DB by status, with A1 overflow counted in `waitingForBatch`.
 - Batch: submit sets `batched` + batch id; result `succeeded` writes; result for an article enriched live in the meantime is ignored; `expired` → `none`, attempts + 1; `ai_usage` rows carry the batch feature and the discount applies in `computeCost`.
 - `POST /api/articles/[id]/enrich` (Session 3): cached path, `force` path, empty body accepted, 404/409 (`pending_review`)/422/502/503, with the status writes of §5.
 - Backfill: `dryRun` returns the estimate with no batch created; scopes select the right rows; `pending_review` articles are excluded.
 - Settings (Session 3): `PATCH /api/settings` with an out-of-range number, an invalid language code or an unknown model id → 422; `''` for `enrich_model_<type>` is accepted.
 
-**E2E** (Playwright, mocked API): opening an unenriched RSS article shows "Generating…", then the structured summary and tags; Regenerate replaces them; the truncation note appears for a truncated fixture. The `pending_review` case is a component test only (`ArticleProvider`, mutation-checked): no API creates a `pending_review` article, only the newsletter poller does, so Playwright has no fixture for it.
+**E2E** (Playwright, mocked API): Generate on an unenriched RSS article shows "Generating…", then the structured summary and tags (the on-open trigger itself is off under Playwright, see the background switch, and is a component test); Regenerate replaces them; the truncation note appears for a truncated fixture. The `pending_review` case is a component test only (`ArticleProvider`, mutation-checked): no API creates a `pending_review` article, only the newsletter poller does, so Playwright has no fixture for it.
 
 ---
 

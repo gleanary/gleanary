@@ -284,6 +284,15 @@ describe('enrichArticle', () => {
       expect(row(article.id)).toMatchObject(doneValues);
     });
 
+    it('a failed run on a batched article that already has a summary (backfill re-stamp) restores done', async () => {
+      respondWith({ error: { type: 'api_error', message: 'boom' } }, 500);
+      const article = seed({ ...doneValues, enrichStatus: 'batched', enrichBatchId: 7 });
+      await expect(
+        enrichArticle(article.id, { force: false, manual: true }),
+      ).rejects.toBeInstanceOf(ExternalServiceError);
+      expect(row(article.id)).toMatchObject({ ...doneValues, enrichStatus: 'done' });
+    });
+
     it('a failed forced run (503) on a done article restores done with the old outputs', async () => {
       respondWith({ error: { type: 'api_error', message: 'boom' } }, 500);
       const article = seed(doneValues);

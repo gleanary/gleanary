@@ -69,7 +69,11 @@ function renderPanel(
   }: { sourceName?: string | null; aiAvailable?: boolean } = {},
 ) {
   render(
-    <ArticleProvider initialArticle={makeArticle(fields)} aiAvailable={aiAvailable}>
+    <ArticleProvider
+      initialArticle={makeArticle(fields)}
+      aiAvailable={aiAvailable}
+      enrichOnOpen={aiAvailable}
+    >
       <ReaderContextPanel sourceName={sourceName} />
     </ArticleProvider>,
   );
@@ -193,7 +197,11 @@ describe('ReaderContextPanel', () => {
       return <span data-testid="ai-tags">{useArticle().article.aiTags}</span>;
     }
     render(
-      <ArticleProvider initialArticle={makeArticle({ id: 900, enrichStatus: 'none' })} aiAvailable>
+      <ArticleProvider
+        initialArticle={makeArticle({ id: 900, enrichStatus: 'none' })}
+        aiAvailable
+        enrichOnOpen
+      >
         <ReaderContextPanel sourceName={null} />
         <AiTagsProbe />
       </ArticleProvider>,

@@ -1,5 +1,6 @@
 import { cache } from 'react';
 import { notFound } from 'next/navigation';
+import { isEnrichBackgroundDisabled } from '@/lib/enrichment';
 import { eq, desc } from 'drizzle-orm';
 import { db } from '@/db';
 import { articles, highlights, sources } from '@/db/schema';
@@ -83,7 +84,11 @@ export default async function ReaderPage({ params, searchParams }: ReaderPagePro
       articleId={article.id}
       initialStatus={article.status as ArticleStatus}
     >
-      <ArticleProvider initialArticle={article} aiAvailable={aiAvailable}>
+      <ArticleProvider
+        initialArticle={article}
+        aiAvailable={aiAvailable}
+        enrichOnOpen={aiAvailable && !isEnrichBackgroundDisabled()}
+      >
         <TTSProvider
           ttsEnabled={ttsEnabled}
           articleId={article.id}

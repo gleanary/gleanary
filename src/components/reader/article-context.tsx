@@ -31,10 +31,22 @@ interface ArticleEnrichContextValue {
 }
 
 /**
- * Statuses the reader enriches on open (docs/modules/article-enrichment.md §2.5, lazy path).
- * `failed` is never retried automatically: the panel shows Retry instead.
+ * Statuses the reader enriches on open (docs/modules/article-enrichment.md §2.5, lazy path),
+ * when the article has no summary yet. `failed` is never retried automatically: the panel
+ * shows Retry instead.
  */
 const AUTO_ENRICH_STATUSES: ReadonlySet<EnrichStatus> = new Set(['none', 'queued', 'batched']);
+
+/** Whether the on-open trigger applies to `article` (§3 A2, §7 edge case 4). */
+function enrichesOnOpen(article: Article): boolean {
+  return (
+    AUTO_ENRICH_STATUSES.has(article.enrichStatus) &&
+    article.status !== 'pending_review' &&
+    // A backfill re-stamps summarized articles `batched`: their summary stands until the
+    // batch result lands, so opening one must not pay for a second, live run.
+    !article.aiSummary?.trim()
+  );
+}
 
 const ArticleContext = createContext<ArticleContextValue | null>(null);
 const ArticleEnrichContext = createContext<ArticleEnrichContextValue | null>(null);
@@ -48,17 +60,21 @@ const ArticleEnrichContext = createContext<ArticleEnrichContextValue | null>(nul
  * id), so a result that settles after navigating away reaches an unmounted provider and is
  * dropped.
  * @param initialArticle - The article data from the server
- * @param aiAvailable - Whether an Anthropic API key is configured (gates the auto-trigger
- *   and the panel's Generate and Regenerate actions)
+ * @param aiAvailable - Whether an Anthropic API key is configured (gates the panel's
+ *   Generate and Regenerate actions)
+ * @param enrichOnOpen - Whether to enrich an unenriched article on mount (the server page
+ *   passes `aiAvailable` unless `ENRICH_BACKGROUND_DISABLED` is set)
  * @param children - Child components that consume the context
  */
 export function ArticleProvider({
   initialArticle,
   aiAvailable = false,
+  enrichOnOpen = false,
   children,
 }: {
   initialArticle: Article;
   aiAvailable?: boolean;
+  enrichOnOpen?: boolean;
   children: React.ReactNode;
 }) {
   const [article, setArticle] = useState<Article>(initialArticle);
@@ -101,25 +117,20 @@ export function ArticleProvider({
   );
 
   // Lazy enrichment on open (§2.5): once per article view, guarded by a ref so a re-render
-  // or Strict Mode's double effect never sends a second request. A newsletter waiting for
-  // sender approval is never enriched (§7, edge case 4).
+  // or Strict Mode's double effect never sends a second request.
   const autoTriggeredRef = useRef(false);
-  const { enrichStatus: initialEnrichStatus, status: initialStatus } = initialArticle;
+  const triggerOnOpen = enrichOnOpen && enrichesOnOpen(initialArticle);
   useEffect(() => {
     if (autoTriggeredRef.current) return;
     autoTriggeredRef.current = true;
-    if (
-      aiAvailable &&
-      AUTO_ENRICH_STATUSES.has(initialEnrichStatus) &&
-      initialStatus !== 'pending_review'
-    ) {
+    if (triggerOnOpen) {
       // Async IIFE: the request is an external system; its state updates come back through
       // `enrich`, which the react-hooks/set-state-in-effect rule can't see through a direct call.
       (async () => {
         await enrich();
       })();
     }
-  }, [aiAvailable, enrich, initialEnrichStatus, initialStatus]);
+  }, [enrich, triggerOnOpen]);
 
   const articleValue = useMemo(
     () => ({ article, updateArticle, progressResetKey, triggerProgressReset }),

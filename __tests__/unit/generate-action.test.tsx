@@ -92,13 +92,19 @@ function ArticleRenderCounter() {
 function Harness({
   article,
   aiAvailable = true,
+  enrichOnOpen = aiAvailable,
 }: {
   article: Partial<Article>;
   aiAvailable?: boolean;
+  enrichOnOpen?: boolean;
 }) {
   const [shown, setShown] = useState(true);
   return (
-    <ArticleProvider initialArticle={makeArticle(article)} aiAvailable={aiAvailable}>
+    <ArticleProvider
+      initialArticle={makeArticle(article)}
+      aiAvailable={aiAvailable}
+      enrichOnOpen={enrichOnOpen}
+    >
       <button onClick={() => setShown((s) => !s)}>toggle widget</button>
       {shown && <GenerateAction hint="No summary yet." />}
       <ArticleProbe />
@@ -322,6 +328,21 @@ describe('ArticleProvider auto-enrich on mount (§2.5 lazy)', () => {
 
   it('does not trigger without an Anthropic API key', () => {
     render(<Harness article={{ enrichStatus: 'none' }} aiAvailable={false} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not trigger when the page turns it off (ENRICH_BACKGROUND_DISABLED), Generate still works', () => {
+    render(<Harness article={{ enrichStatus: 'none' }} enrichOnOpen={false} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    deferFetch();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trigger for a batched article that already has a summary (backfill re-stamp)', () => {
+    render(<Harness article={{ enrichStatus: 'batched', aiSummary: '**Legacy.** Kept.' }} />);
 
     expect(fetchMock).not.toHaveBeenCalled();
   });

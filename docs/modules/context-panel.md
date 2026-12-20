@@ -182,7 +182,7 @@ The empty state for the summary and tags sections. Both read the article's **one
   - Results apply through the provider's own state (`updateArticle`), so the article (summary, tags, `enrichStatus`, `enrichedAt`, `enrichTruncated`) and the request state change together in one render.
   - The request closure captures only the article id, not the article, so a request left running after navigation does not keep the previous article's content in memory.
   - A failed `fetch` (offline, server restart) and an unexpected response shape both end in the inline error, so the spinner always stops.
-- **Auto-trigger on mount** (docs/modules/article-enrichment.md §2.5, lazy path): when the provider mounts with `aiAvailable`, `enrichStatus` in `none`, `queued` or `batched`, and `status !== 'pending_review'`, it calls `enrich()` once. A ref guards it, so a re-render or Strict Mode's double effect never sends a second request; `failed` is not retried automatically (the panel shows Retry).
+- **Auto-trigger on mount** (docs/modules/article-enrichment.md §2.5, lazy path): when the provider mounts with `enrichOnOpen` (the page passes `aiAvailable`, unless `ENRICH_BACKGROUND_DISABLED` is set), `enrichStatus` in `none`, `queued` or `batched`, no summary yet, and `status !== 'pending_review'`, it calls `enrich()` once. A ref guards it, so a re-render or Strict Mode's double effect never sends a second request; `failed` is not retried automatically (the panel shows Retry).
 
 ---
 

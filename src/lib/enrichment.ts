@@ -179,7 +179,11 @@ interface RunInput {
   sourceType: SourceType;
   content: string;
   manual: boolean;
-  /** The run started from `done` (a forced Regenerate): a failure restores `done`. */
+  /**
+   * The article already has a result: the run started from `done` (a forced Regenerate), or
+   * it carries a summary under another status (a backfill re-stamped it `batched`). A
+   * failure restores `done` and zero surviving tags keep the old ones.
+   */
   wasDone: boolean;
 }
 
@@ -211,14 +215,17 @@ function prepareRun(
   if (article.status === 'pending_review') {
     throw new ConflictError('Article is waiting for sender approval');
   }
-  const wasDone = article.enrichStatus === 'done';
-  if (wasDone && !options.force) return { cached: { article: toView(article), cached: true } };
+  if (article.enrichStatus === 'done' && !options.force) {
+    return { cached: { article: toView(article), cached: true } };
+  }
+  // As RELEASED_STATUS_SQL (batch) and the startup recovery: a summary is a result to keep
+  const wasDone = article.enrichStatus === 'done' || !!article.aiSummary?.trim();
 
   requireAnthropicApiKey();
 
   const content = selectEnrichContent(article);
   if (!content) {
-    // Never retried by the sweep; a `done` article keeps its result (step 9 rule).
+    // Never retried by the sweep; an article with a result keeps it (step 9 rule).
     if (!wasDone)
       writeEnrichStatus(id, { enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS });
     logger.info({ event: 'enrich_no_content', articleId: id }, 'Article has no content to enrich');
