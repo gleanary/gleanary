@@ -49,10 +49,10 @@ None.
 
 No routes of its own. The panel's Generate, Retry and Regenerate actions and the on-open trigger call `POST /api/articles/[id]/enrich` (contract in docs/modules/article-enrichment.md §5), through `requestArticleEnrichment(articleId, { force })` in `src/lib/article-api.ts`, which maps the response's `article` object onto the article row (`aiTags` back to its JSON string).
 
-| Action                   | Body               | Response                                                 |
-| ------------------------ | ------------------ | -------------------------------------------------------- |
-| On open, Generate, Retry | `{ force: false }` | `{ article: EnrichedArticleView, cached: boolean }`      |
-| Regenerate               | `{ force: true }`  | same; a failure keeps the previous summary (§7, case 17) |
+| Action                   | Body                                                                               | Response                                                 |
+| ------------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| On open, Generate, Retry | `{ force: false }`, or `{ force: true }` when the article is already `done` (§5.6) | `{ article: EnrichedArticleView, cached: boolean }`      |
+| Regenerate               | `{ force: true }`                                                                  | same; a failure keeps the previous summary (§7, case 17) |
 
 The route returns **422** when the article has no content, **404** for an unknown article, **409** for a `pending_review` newsletter, **502** for an unusable model reply and **503** when the provider fails or no key is configured. The panel shows the error message inline with a Retry button (under the summary when one exists).
 
@@ -170,7 +170,7 @@ As built: `<Field>` renders a `dt`/`dd` row (`data-testid="panel-field"`) inside
 
 The empty state for the summary and tags sections. Both read the article's **one** enrich request (there is no per-section request since enrichment Session 6).
 
-- Idle: a short muted hint (`hint` prop) and a "Generate" `Button` (`variant="outline" size="sm"`, `Sparkles` icon).
+- Idle: a short muted hint (`hint` prop) and a "Generate" `Button` (`variant="outline" size="sm"`, `Sparkles` icon). Generate and Retry call `enrich({ force })` with `force` true only when the article is already `done` (a summary whose tags were all dropped): the route answers `cached` otherwise.
 - Pending: "Generating…" with a spinner (`role="status"`, no button). Navigating away during the request leaves the server work running; the result is stored on the article.
 - Error: the message inline in `text-destructive` (`role="alert"`) with a Retry button.
 - Unavailable: if no Anthropic key is configured (`!getConfig('anthropic_api_key')`, passed from the server page to `ArticleProvider` as `aiAvailable` and read from `useArticleEnrich()`), the hint "Add an Anthropic API key in Settings to generate" linking to `/settings`. No button.

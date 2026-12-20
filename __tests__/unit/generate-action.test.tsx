@@ -162,6 +162,18 @@ describe('GenerateAction', () => {
     });
   });
 
+  it('forces the run on a done article, whose tags were all dropped', () => {
+    renderAction(true, { enrichStatus: 'done', aiSummary: '**Done.** No tags.', aiTags: '[]' });
+    deferFetch();
+
+    fireEvent.click(generateButton());
+
+    expect(lastRequest()).toEqual({
+      url: `/api/articles/${ARTICLE_ID}/enrich`,
+      body: { force: true },
+    });
+  });
+
   it('success: applies the summary, tags and status through the article context', async () => {
     renderAction();
     const request = deferFetch();

@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { Loader2, RotateCcw, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useArticleEnrich } from '@/components/reader/article-context';
+import { useArticle, useArticleEnrich } from '@/components/reader/article-context';
 
 interface GenerateActionProps {
   /** Muted hint shown while idle (e.g. "No summary yet."). */
@@ -15,12 +15,15 @@ interface GenerateActionProps {
  * from `useArticleEnrich()` (docs/modules/article-enrichment.md §6.1). Pending shows
  * "Generating…" with a spinner; an error shows inline with a Retry button; idle offers
  * Generate. The request is owned by `ArticleProvider`, so it survives this widget
- * remounting. Without an Anthropic API key it links to Settings instead.
+ * remounting. On a `done` article (a summary whose tags were all dropped) the run is forced,
+ * since the route answers `cached` otherwise. Without an Anthropic API key it links to
+ * Settings instead.
  * @param props.hint - Hint shown while idle
  * @returns The empty state
  */
 export function GenerateAction({ hint }: GenerateActionProps) {
   const { enrichRequest, enrich, aiAvailable } = useArticleEnrich();
+  const { article } = useArticle();
 
   if (!aiAvailable) {
     return (
@@ -54,7 +57,11 @@ export function GenerateAction({ hint }: GenerateActionProps) {
       ) : (
         <p className="text-sidebar-foreground/60 text-sm">{hint}</p>
       )}
-      <Button variant="outline" size="sm" onClick={() => enrich()}>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => enrich({ force: article.enrichStatus === 'done' })}
+      >
         {failed ? <RotateCcw /> : <Sparkles />}
         {failed ? 'Retry' : 'Generate'}
       </Button>
