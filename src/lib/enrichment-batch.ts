@@ -61,7 +61,10 @@ export interface SubmitBatchResult {
   batchId: number | null;
   /** Requests in the batch. */
   submitted: number;
-  /** Articles left out because they have no content (marked `failed`, attempts capped). */
+  /**
+   * Articles left out because they have no content (marked `failed`, attempts capped, unless
+   * `done` or owned by a live run).
+   */
   skipped: number;
 }
 
@@ -160,10 +163,11 @@ export async function submitBatch(
   }
 
   if (empty.length > 0) {
-    // As the live path's step 6: never retried by the sweep.
+    // As the live path's step 6: never retried by the sweep. A `done` article keeps its
+    // result (step 9 rule), and one a live run owns is left to that run.
     db.update(articles)
       .set({ enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS })
-      .where(inArray(articles.id, empty))
+      .where(and(inArray(articles.id, empty), SUBMITTABLE_SQL, ne(articles.enrichStatus, 'done')))
       .run();
     logger.info(
       { event: 'enrich_batch_no_content', count: empty.length },

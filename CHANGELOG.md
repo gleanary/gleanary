@@ -99,6 +99,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Batch submit no longer fails an enriched article with no content** (article enrichment): the no-content branch of `submitBatch` wrote `failed` with the attempt cap to every listed article without the rules the batched stamp applies, so a `done` article whose content had become blank lost its enriched status, and an article a live run owns could be overwritten. It now skips `done` articles and those `queued` or `running`, as the live path's step 6 does.
 - **Manual Enrich on a queued article no longer strands it** (article enrichment): `enrichNow` pulls a waiting article out of the live queue, and when the run could not start (API key removed, article deleted or pending review) the row stayed `queued` until a restart, since the sweep only reads `none` and `failed`. The release to `none` (attempts unchanged) now lives in `enrichArticle` itself, so every caller gets it; a release write that fails is logged (`enrich_queue_release_failed`) without masking the run's own error, and so is a failure write inside the run (`enrich_status_write_failed`), which used to escape unlogged.
 - **Context panel E2E (mobile sheet)**: the sheet specs now wait for the slide-in animation to finish before reading the sheet's position, so touch drags no longer land below the body when the machine is loaded (the scrolled-body drag spec was flaky).
 - **Sonnet 5 pricing**: Sonnet 5 is now priced at its $2/$10 rate card (was $3/$15), so the AI usage dashboard no longer overstates its spend.

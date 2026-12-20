@@ -156,6 +156,31 @@ describe('enrichment batch path', () => {
       expect(batchRows()[0]!.requestCount).toBe(1);
     });
 
+    it('leaves a no-content article alone when it is done or owned by a live run', async () => {
+      const done = seed({
+        enrichStatus: 'done',
+        enrichAttempts: 1,
+        aiSummary: '**Old**',
+        contentMarkdown: '',
+        contentText: '',
+      }).id;
+      const running = seed({ enrichStatus: 'running', contentMarkdown: '', contentText: '' }).id;
+      const full = seed().id;
+
+      expect(await submitBatch([done, running, full])).toEqual({
+        batchId: 1,
+        submitted: 1,
+        skipped: 2,
+      });
+
+      expect(row(done)).toMatchObject({
+        enrichStatus: 'done',
+        enrichAttempts: 1,
+        aiSummary: '**Old**',
+      });
+      expect(row(running).enrichStatus).toBe('running');
+    });
+
     it('creates no batch when every article is skipped or the list is empty', async () => {
       const empty = seed({ contentMarkdown: '', contentText: '' }).id;
       expect(await submitBatch([])).toEqual({ batchId: null, submitted: 0, skipped: 0 });
