@@ -106,8 +106,9 @@ except for the hard stops.
   a data migration, or security-relevant semantics (auth, sanitization, URL validation,
   crypto) that no test covers. Give a crisp recommendation and the evidence.
 
-- ✅ **Merge** (`gh pr merge <n> --squash --auto`, so branch protection is respected) when no
-  hard stop applies, every investigated flag is resolved with recorded evidence, any
+- ✅ **Merge** (`gh pr merge <n> --squash --auto --match-head-commit <vetted-sha>`: `--auto`
+  respects branch protection, and `--match-head-commit` refuses the merge if the head moved
+  after you vetted it, see step 3) when no hard stop applies, every investigated flag is resolved with recorded evidence, any
   migration is applied, and CI is green (or red only with baseline-matching failures the
   user approved merging over). Green CI is the verification signal for PRs that need no
   code change — do not check those out locally. A `deps:needs-human` label is no blocker
@@ -160,10 +161,37 @@ in your message, and let CI (which has no secrets) be the only place the new cod
 
 Immediately after each merge, comment `@dependabot rebase` on **all** remaining queue PRs
 that only carry Dependabot's commits, so
-their rebases run while you wait on the next one. The dossiers' changelog/usage analysis
-stays valid, but `mergeable`/`mergeStateStatus` and CI go stale the moment a sibling merges.
-Before acting on the next PR: `gh pr view <n> --json state,mergeable,mergeStateStatus` and
-`gh pr checks <n>`; wait for the rebase + re-run rather than forcing. If Dependabot closes a
+their rebases run while you wait on the next one. `mergeable`/`mergeStateStatus` and CI go
+stale the moment a sibling merges. Before acting on the next PR:
+`gh pr view <n> --json state,mergeable,mergeStateStatus,headRefOid` and `gh pr checks <n>`;
+wait for the rebase + re-run rather than forcing. The repo does not require branches to be
+up to date, so a stale pre-rebase head can look mergeable: wait until `headRefOid` differs
+from the SHA you vetted (or the rebase is confirmed a no-op) before merging.
+
+**A rebase can change the versions, not just the base.** `@dependabot rebase` re-resolves
+the update, so a PR vetted at one version can come back at a newer release, and a group PR
+can come back with dozens of new transitive versions. (On 2026-12-20 this put 69 unvetted
+versions on main: sdk 1.14→1.20, lucide-react 1.79→1.91, marked 18.3→18.4.1, and most of
+the dev group.) So at vetting time, record each PR's head SHA and its introduced versions
+(name@version for every lockfile entry added or changed against main). Whenever a PR's
+head moves, before merging:
+
+1. Re-diff the new head's `package-lock.json` against current `main`, and list every
+   introduced name@version that is not in the recorded set.
+2. If that list is empty, update the recorded head SHA and continue.
+3. Otherwise, run every step-1 hard-stop check on the new versions: malware advisory,
+   `resolved` source, install scripts, publisher vs the previous version's maintainers,
+   7-day age, and `npm audit signatures` on the new head's lockfile in a scratch directory.
+   For a new version of a direct dependency, also re-read its changelog from the vetted
+   version to the new one and re-check its breaking changes against our usage (step 1,
+   Migrate). Investigate soft flags the same way as in step 1.
+4. Merge only with `--match-head-commit` set to the SHA you just re-vetted. If a hard stop
+   fires, escalate that PR and continue the train with the others.
+
+The same applies to any automated train script: it must compare the head SHA against the
+vetted one and stop for re-vetting on a mismatch, never merge just because CI is green.
+
+If Dependabot closes a
 queued PR mid-train as **superseded by a newer version**, that's benign — count it as
 handled and triage the successor PR next cycle, don't chase it now.
 Dependabot stops rebasing a PR once it carries someone else's commits (and
