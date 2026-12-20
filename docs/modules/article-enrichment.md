@@ -1,7 +1,7 @@
 # Module: Article Enrichment (auto summary, tags and concept index)
 
 **Status**: Session 3 done (enrichment core: migration 0025, `enrichment-core.ts`, `enrichArticle`, `POST /api/articles/[id]/enrich`, settings keys)
-**Spec date**: 2026-11-06, checked against `main` @ `52c69c5` (Sessions 1–2 merged; Session 3 readiness review applied)
+**Spec date**: 2026-11-06, checked against `main` @ `dae05d4` (Sessions 1–3 merged; Session 4 readiness review applied 2026-11-10)
 **Schema tables**: `articles` (new enrichment columns, `source_id` NOT NULL), `sources` (`deleted_at`, new `web_save` type, singleton unique index), `ai_batches` (new), `settings` (new keys), `ai_usage` (new feature value)
 **Extends**: Module 7 (AI Features), Context Panel, Settings System, AI Usage
 **Supersedes**: `POST /api/ai/summarize`, `POST /api/ai/tag`, `POST /api/ai/index/backfill`, `scheduleConceptIndex()`
@@ -40,7 +40,7 @@ It ships with two prerequisites from the same design discussion:
 
 ### Additions made while writing the spec (flagged for review)
 
-- **A1 — Bulk guard.** If one ingestion run (a Readwise sync, a feed poll, a newsletter approval) creates more than `enrich_bulk_threshold` articles (default 25) whose source is set to `auto`, those articles go to the batch path instead of the live queue. Without this, a first Readwise sync of 2,000 documents would make 2,000 full-price Sonnet calls (about $45).
+- **A1 — Bulk guard.** If one ingestion run (one Readwise sync, one feed's poll, one newsletter poll or one sender approval; §2.5) creates more than `enrich_bulk_threshold` articles (default 25) whose source is set to `auto`, those articles go to the batch path instead of the live queue. Without this, a first Readwise sync of 2,000 documents would make 2,000 full-price Sonnet calls (about $45).
 - **A2 — Opening an article always enriches it,** whatever its source's policy, if it isn't enriched yet. This also covers an article that is waiting in a batch, so the three policies only differ in what happens _before_ the article is opened. **Exception:** articles with `status = 'pending_review'` (newsletters from a sender not yet approved) are never enriched on open, even though the reader can display them (§7, edge case 4).
 
 ---
@@ -55,6 +55,7 @@ Each article carries an `enrich_status`:
 none ──(auto: ingestion hook)──────────▶ queued ──▶ running ──┬──▶ done
   │                                                           └──▶ failed (sweep retries while attempts < 3)
   ├──(batch: scheduler submits)──▶ batched ──(result)──┬──▶ done
+  ├──(A1 overflow: ingestion hook)──▶ batched, batch id NULL ──(scheduler submits)──▶ batched
   │                                                    └──▶ none, attempts + 1 (errored / expired / canceled)
   │
   ├──(A2 auto-trigger: status ∈ {none, queued, batched}, not pending_review, article opened → POST enrich)──▶ running
@@ -69,11 +70,11 @@ The A2 edge is what the reader triggers on its own. The manual edge is Generate,
 A failed **live** call leaves the article `failed`; the auto sweep picks it up again (`enrich_status IN ('none','failed')`, attempts < 3). A failed **batch** request goes back to `none` so the next batch tick resubmits it.
 
 - **`none`**: not enriched. This is the state of new `lazy` and `batch` articles, and of `auto` articles before the hook runs.
-- **`queued`**: in the in-process queue (auto mode). The in-process queue is lost on restart, so the scheduler's startup sweep resets `queued` and `running` back to `none`.
+- **`queued`**: in the in-process queue (auto mode). The in-process queue is lost on restart, so the scheduler's startup recovery (§2.5) resets `queued` and `running` rows: to `done` when the article has a non-blank `ai_summary`, otherwise to `none`.
 - **`running`**: a live call is in flight.
-- **`batched`**: part of a submitted Anthropic batch (`enrich_batch_id` is set).
+- **`batched`**: part of a submitted Anthropic batch (`enrich_batch_id` is set), or, with `enrich_batch_id = NULL`, an A1 overflow article waiting for the next batch submit (§2.5).
 - **`done`**: summary, tags and index are written.
-- **`failed`**: the last attempt failed. `enrich_attempts` counts attempts. After 3 failures the sweep stops retrying. The panel still offers Retry, which resets the attempt count.
+- **`failed`**: the last attempt failed. `enrich_attempts` counts attempts. After 3 failures the sweep stops retrying. The panel still offers Retry, which resets the attempt count. The sweep retries on every tick with no backoff (accepted for v1, decided 2026-11-10): a provider outage or a bad key can use all 3 attempts in 15 minutes. Failed provider calls are not billed, and the Session 5 backfill with `scope: 'missing'` recovers `failed` articles.
 - **Legacy rows**: articles that already have a non-blank `ai_summary` are migrated to `done` with `enriched_at = NULL`, even when their `ai_tags` or `ai_index` is missing (decided 2026-11-06). A2 does not fill those gaps on open; the backfill can target them with `scope: 'legacy'`.
 
 ### 2.2 Policy resolution
@@ -247,27 +248,30 @@ Article content:
 
 ### 2.5 Execution paths
 
-**Ingestion hook.** `onArticlesIngested(ids: number[], opts?: { bulk?: boolean })` in `src/lib/enrichment.ts`, called after the insert at every ingestion site:
+**Ingestion hook.** `onArticlesIngested(ids: number[])` in `src/lib/enrichment.ts` (no options), called once per ingestion run, after the inserts, at every ingestion site. A run is one route request, one `pollFeed` call (one feed), one `pollNewsletters` call, one `runReadwiseImport` call, or one sender approval (decided 2026-11-10); A1 counts per run. The pollers and the Readwise import collect the new ids and call the hook on every exit path (`finally`), so an interrupted run still reports what it inserted:
 
-| Site                                                    | Call                                                                                                                                                                                                                               |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/articles` (extension)                        | `onArticlesIngested([id])`                                                                                                                                                                                                         |
-| `POST /api/articles/parse` (web, PDF, HTML) — 3 inserts | `onArticlesIngested([id])`; replaces `scheduleConceptIndex`. For the PDF insert, call it **after** the OCR attempt, whatever its outcome (see §7, edge case 2)                                                                     |
-| `POST /api/upload`                                      | `onArticlesIngested([id])` after the OCR attempt, whatever its outcome; replaces `scheduleConceptIndex`                                                                                                                            |
-| `feed-poller.ts`                                        | once per poll run with all new ids. The insert uses `.run()` today; switch it to `.returning({ id })` to collect them                                                                                                              |
-| `newsletter-poller.ts`                                  | only for articles created with `status = 'inbox'`; `pending_review` articles are skipped. Both inserts use `.run()` today; switch them to `.returning({ id })`                                                                     |
-| `PATCH /api/newsletters/[id]` (approve sender)          | with the ids moved from `pending_review` to `inbox`. Today the approve branch sets `status: 'inbox'` on **every** article of the sender and returns nothing; filter it on `status = 'pending_review'` and add `.returning({ id })` |
-| `readwise-import.ts`                                    | once per sync run with all new ids (the insert already returns the id)                                                                                                                                                             |
+| Site                                                    | Call                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/articles` (extension)                        | `onArticlesIngested([id])`                                                                                                                                                                                                                               |
+| `POST /api/articles/parse` (web, PDF, HTML) — 3 inserts | `onArticlesIngested([id])`; replaces `scheduleConceptIndex`. For the PDF insert, call it **after** the OCR attempt, whatever its outcome (see §7, edge case 2)                                                                                           |
+| `POST /api/upload`                                      | `onArticlesIngested([id])` after the OCR attempt, whatever its outcome; replaces `scheduleConceptIndex`                                                                                                                                                  |
+| `feed-poller.ts`                                        | once per `pollFeed` call (one feed) with that feed's new ids, which covers both callers (`pollAllFeeds` and `POST /api/feeds/poll` with a `sourceId`). The insert uses `.run()` today; switch it to `.returning({ id })` to collect them                 |
+| `newsletter-poller.ts`                                  | once per `pollNewsletters` call, only with the articles created with `status = 'inbox'`; `pending_review` articles are skipped. The article insert uses `.run()` today; switch it to `.returning({ id })` (the `sources` insert already returns its row) |
+| `PATCH /api/newsletters/[id]` (approve sender)          | with the ids moved from `pending_review` to `inbox`. Today the approve branch sets `status: 'inbox'` on **every** article of the sender and returns nothing; filter it on `status = 'pending_review'` and add `.returning({ id })`                       |
+| `readwise-import.ts`                                    | once per sync run with all new ids (the insert already returns the id)                                                                                                                                                                                   |
 
-One non-ingestion site re-enters the hook: the PDF branch of `POST /api/ai/clean` (OCR retry from the reader's banner) resets the article to `enrich_status='none'`, `enrich_attempts=0` after a successful OCR and calls `onArticlesIngested([id])` (§7, edge case 2).
+One non-ingestion site re-enters the hook: the PDF branch of `POST /api/ai/clean` (OCR retry from the reader's banner) resets the article to `enrich_status='none'`, `enrich_attempts=0` after a successful OCR and calls `onArticlesIngested([id])`, but only when its `enrich_status` is `failed` or `none` (decided 2026-11-10; §7, edge case 2). The branch runs for any PDF, so an article that is `done`, `queued`, `running` or `batched` is left alone: re-extracting a PDF never re-enriches it on its own (§7, edge case 3).
 
-For each id the hook resolves the policy:
+For each id the hook resolves the mode with `resolveEnrichMode(getConfig, type)`, once per source type. It does not call `resolveEnrichPolicy`, which logs a model-fallback warning on every call; the model is resolved when the run starts.
 
-- `auto` → enqueue (`enrich_status='queued'`). If the run's auto count is above `enrich_bulk_threshold` (A1), the articles are left `none` and flagged for the next batch tick: the article ids are held in memory, and the tick submits them whatever the batch thresholds.
+- `auto` → enqueue (`enrich_status='queued'`). If the run's auto count is above `enrich_bulk_threshold` (A1), none of them is enqueued: they are set to `enrich_status='batched'` with `enrich_batch_id = NULL`, which means "waiting for batch submit" (decided 2026-11-10). Nothing is held in memory, so the overflow survives a restart. The auto sweep never selects them (it reads only `none` and `failed`), recovery leaves them alone, and A2 still enriches them on open. The Session 5 batch tick submits them whatever the batch thresholds; until Session 5 lands they wait (Sessions 4–6 deploy together, §11).
 - `lazy` and `batch` → no-op (they stay `none`).
-- No API key → no-op, silently, as the concept index works today.
+- No API key → no-op, with no log (today the concept index logs an `ai_index_failed` warning in that case, `src/lib/ai.ts`).
+- `ENRICH_BACKGROUND_DISABLED=true` → no-op (see the background switch below).
 
 The hook never throws into the ingestion path. Errors are logged.
+
+**Background switch (decided 2026-11-10).** With the env var `ENRICH_BACKGROUND_DISABLED=true`, the hook and the scheduler (recovery included) do nothing; `POST /api/articles/[id]/enrich` still works. `playwright.config.ts` sets it in the web server env for every run, local and CI. Without it, a local run with a real key pays for a Sonnet call per fixture article (the dev DB is mostly E2E fixtures saved "now", so the sweep takes them too), and in CI (dummy key, closed port) every created article fails three times in the background while specs run. It is read from `process.env`, never stored as a setting. Document it in `.env.example` and `README.md`.
 
 **Single run (Session 3).** `enrichArticle(id, { force = false, manual = false })` in `src/lib/enrichment.ts` is the one function that enriches an article. Everything else calls it: the route (with `manual: true`), the queue and the sweep. It returns `Promise<EnrichResult>`, with `EnrichResult = { article: EnrichedArticleView; cached: boolean }` (`EnrichedArticleView` is the `article` object of the §5 response, and the route's `EnrichArticleResponse` is an alias of `EnrichResult`, not a second definition; the types live in `src/types/index.ts`, next to `ENRICH_STATUSES` and `EnrichStatus`. The schema enum in §4.2 is a literal copy, not an import: `src/db/schema.ts` imports nothing from `@/types`, the same pattern as `ai_usage.feature`. A unit test asserts the two lists are equal).
 
@@ -279,24 +283,31 @@ Steps, in this order:
 4. **Cached?** `enrich_status = 'done'` and not `force` → return `{ article, cached: true }`. No writes, no call.
 5. **API key?** No key configured → `ExternalServiceError` (503) from `requireAnthropicApiKey()`. No writes: the status and attempts stay as they are, so adding a key later works without a reset (decided 2026-11-06).
 6. **Content?** No content (§2.4) → `ValidationError('Article has no content to analyze')` (422). If the article was `done` (force), nothing is written (step 9 rule). Otherwise set `enrich_status = 'failed'`, `enrich_attempts = 3`, so the sweep stops.
-7. **Register** the run's promise in `inFlight` **synchronously**, before the first `await`. Steps 1–6 are synchronous (better-sqlite3), so two concurrent calls can't both miss the map. Concretely, `enrichArticle` is a plain (non-`async`) function: it runs steps 1–6 synchronously, throwing errors as rejected promises (`return Promise.reject(err)`), then does `const p = run(...); inFlight.set(id, p); return p;`, where `run` is the `async` function holding steps 8–9. `run` deletes the entry in its `finally` (only if `inFlight.get(id) === p`).
+7. **Register** the run's promise in `inFlight` **synchronously**, before the first `await`. Steps 1–6 are synchronous (better-sqlite3), so two concurrent calls can't both miss the map. Concretely (as built in Session 3), `enrichArticle` is an `async` function that awaits nothing before `inFlight.set(id, p)`: steps 1–6 run synchronously in its body (a throw becomes a rejected promise), then it does `const p = run(...); inFlight.set(id, p); return p;`, where `run` is the `async` function holding steps 8–9. `run` deletes the entry in its `finally` (only if `inFlight.get(id) === p`).
 8. **Start**: one `UPDATE` sets `enrich_status = 'running'`, `enrich_batch_id = NULL` (edge case 15), and `enrich_attempts = 0` when `manual` (so Retry always works). Then build the request and make the call.
 9. **Finish.**
    - Success: the one `UPDATE` of §2.3, with `enrich_attempts = 0` and `enriched_at = datetime('now')`. If it updates 0 rows (the article was deleted during the call), log `enrich_article_vanished` and throw `NotFoundError` (404).
    - Failure: any error thrown after step 8's `UPDATE` (503 provider or timeout, 502 payload, and also an unexpected error such as a DB or formatter failure, which keeps its own status code). If the run started from `done` (a forced Regenerate), restore `enrich_status = 'done'` and leave the outputs and `enrich_attempts` unchanged (decided 2026-11-06), so a failed Regenerate never loses a good summary and never makes the sweep re-enrich it. Otherwise set `enrich_status = 'failed'` and `enrich_attempts = enrich_attempts + 1`. In both cases log `enrich_failed` (warn) with the article id, model, status code and resulting attempts. Then rethrow. A `manual` run reset attempts to 0 at step 8, so a failure through the route always ends at `failed`/1; the `+ 1` accumulates only for `manual: false` callers (the Session 4 queue and sweep). If the article was deleted during a failed call, the failure `UPDATE` matches 0 rows and the original error is rethrown, not a 404 (accepted: the client gets the provider error for an article that no longer exists).
    - No status write sets `updated_at` (§2.3).
 
-- **Stale `running` in Session 3.** Until Session 4's recovery tick exists, a crash mid-call leaves the article `running`. That is harmless in Session 3: nothing gates on `running` (deduplication uses the in-memory `inFlight` map), and a manual call runs it. A stale `running` is not `done`, so step 9's failure branch sets `failed`.
-- **Module state.** `inFlight` is module-level state. Keep it on `globalThis` (keyed `Symbol.for('gleanary.enrich.inFlight')`) rather than a plain module `const`: from Session 4 the queue runs from `instrumentation.ts`, which Next.js may load as a separate module instance from the route handlers, and dev HMR reloads modules. Session 4 adds a test that the queue and the route see the same map.
+- **Stale `running` in Session 3.** Until Session 4's startup recovery exists, a crash mid-call leaves the article `running`. That is harmless in Session 3: nothing gates on `running` (deduplication uses the in-memory `inFlight` map), and a manual call runs it. A stale `running` is not `done`, so step 9's failure branch sets `failed`.
+- **Module state.** `inFlight` is module-level state. Keep it on `globalThis` (keyed `Symbol.for('gleanary.enrich.inFlight')`) rather than a plain module `const`: from Session 4 the queue runs from `instrumentation.ts`, which Next.js may load as a separate module instance from the route handlers, and dev HMR reloads modules. The live queue's state (the FIFO and the running count) and the scheduler's started flag live on `globalThis` the same way (`Symbol.for('gleanary.enrich.queue')`); the existing schedulers keep theirs in a module-level `let` (`src/lib/feed-scheduler.ts`), which is not enough here. Session 4 adds a test that imports the module twice with `vi.resetModules()` and asserts that both instances share the queue and the `inFlight` map.
 
-**Live queue (Session 4).** An in-process FIFO queue with concurrency 2 (`ENRICH_CONCURRENCY`) whose workers call `enrichArticle`. It adds `enrichNow(id, { force })`: if the article is queued, remove it from the queue and run it immediately; otherwise defer to `enrichArticle`, which handles the in-flight case. When Session 4 lands, the route switches from `enrichArticle` to `enrichNow`.
+**Live queue (Session 4).** An in-process FIFO queue with concurrency 2 (`ENRICH_CONCURRENCY`) whose workers call `enrichArticle(id)` (`manual: false`). It is new code: `runWithConcurrency` (`src/lib/concurrency.ts`) runs a fixed array and does not fit a queue that grows while it runs. Enqueuing an id that is already waiting is a no-op. Worker errors are logged, never thrown.
 
-**Scheduler.** `src/lib/enrichment-scheduler.ts`, started from `instrumentation.ts` next to the feed and newsletter schedulers. It uses `node-cron` every 5 minutes with `noOverlap: true`. Each tick runs, in order:
+- **No stuck `queued`.** `enrichArticle` throws before any write when no API key is configured (step 5). If it rejects and the article is still `queued`, the worker sets it back to `none` without touching attempts, with an `UPDATE … WHERE enrich_status = 'queued'`. Otherwise the row would stay `queued` until the next restart, since the sweep reads only `none` and `failed`.
+- **`enrichNow(id, { force })`**: if the article is queued, remove it from the queue and run it immediately; otherwise defer to `enrichArticle`, which handles the in-flight case. It always calls `enrichArticle` with `manual: true` (it is the route's entry point, and Retry must reset attempts). When Session 4 lands, the route switches from `enrichArticle` to `enrichNow`.
+- **Tests.** The queue exports `drainEnrichQueue(): Promise<void>`, which resolves when the queue is empty and no worker is running, so tests can await background runs. Tests of an ingestion site that set an API key but are not about enrichment mock `onArticlesIngested` (for example `ai-clean.test.ts`, whose PDF branch now re-enters the hook); an unmocked background call would trip the MSW tripwire.
 
-1. **Recovery** (first tick after boot only): `queued`/`running` → `none`.
-2. **Auto sweep**: articles whose source resolves to `auto`, with `enrich_status IN ('none','failed')`, `enrich_attempts < 3` and `saved_at` within the last 14 days, are enqueued, at most 50 per tick. This covers restarts, failures and articles that arrived without an API key configured. The 14-day window stops a newly added API key from enriching the whole history; that's what the backfill is for.
-3. **Batch submit**: candidates are articles in `none` (attempts < 3) whose source resolves to `batch`, plus the A1 overflow. A batch is submitted when `count ≥ enrich_batch_min_articles` (default 20), **or** when the oldest candidate's `saved_at` is older than `enrich_batch_max_age_days` (default 1), **or** when A1 overflow is waiting. A batch holds at most 500 articles; anything left over goes in the next tick.
-4. **Batch poll**: for each `ai_batches` row with `status = 'in_progress'`, retrieve it. When `processing_status === 'ended'`, stream the results and apply them (see below).
+**Scheduler.** `src/lib/enrichment-scheduler.ts`, started from `instrumentation.ts` next to the feed and newsletter schedulers. With `ENRICH_BACKGROUND_DISABLED=true` it does not start.
+
+**Recovery** runs once in the scheduler's init, before the cron starts (not on the first tick, which can come 5 minutes after boot, when the hook may already have queued new articles). `queued` and `running` rows go to `done` when the article has a non-blank `ai_summary` (so a Regenerate that crashed mid-call keeps its summary and is not re-enriched), otherwise to `none`. `batched` rows are left alone.
+
+Then it uses `node-cron` every 5 minutes with `noOverlap: true`. Each tick runs, in order:
+
+1. **Auto sweep**: articles whose source resolves to `auto`, with `enrich_status IN ('none','failed')`, `enrich_attempts < 3` and `saved_at` within the last 14 days, are enqueued, at most 50 per tick. It does nothing when no API key is configured (the queue would only bounce them). The source types that resolve to `auto` are computed once per tick with `resolveEnrichMode`. This covers restarts, failures and articles that arrived without an API key configured. The 14-day window stops a newly added API key from enriching the whole history; that's what the backfill is for.
+2. **Batch submit** (Session 5): candidates are articles in `none` (attempts < 3) whose source resolves to `batch`, plus the A1 overflow (`batched` with `enrich_batch_id = NULL`). A batch is submitted when `count ≥ enrich_batch_min_articles` (default 20), **or** when the oldest candidate's `saved_at` is older than `enrich_batch_max_age_days` (default 1), **or** when A1 overflow is waiting. A batch holds at most 500 articles; anything left over goes in the next tick.
+3. **Batch poll** (Session 5): for each `ai_batches` row with `status = 'in_progress'`, retrieve it. When `processing_status === 'ended'`, stream the results and apply them (see below).
 
 **Batch path** (`src/lib/enrichment-batch.ts`), using the Anthropic SDK's `messages.batches.create`, `retrieve` and `results`:
 
@@ -306,7 +317,7 @@ Steps, in this order:
   - `errored`, `expired`, `canceled`: set `none` and increment attempts, so the next tick picks it up again.
   - Write one `ai_usage` row per succeeded request (feature `article_enrich_batch`, `run_id` = batch id). Batch pricing is 50% of the live rate: add a `BATCH_DISCOUNT = 0.5` multiplier in `pricing.ts`, applied when the feature is `article_enrich_batch`. `computeCost(row: UsageRow)` can't see the feature today: add an optional `feature` field to `UsageRow`, apply the multiplier in `computeCost` when it is `article_enrich_batch`, and make every caller that prices `ai_usage` rows (the AI usage dashboard queries) select `feature`.
   - Then set the `ai_batches` row to `processed`.
-- **Submit failure** (network error, 4xx/5xx): articles stay `none`, the error is logged, and the next tick retries.
+- **Submit failure** (network error, 4xx/5xx): articles stay as they were (`none`, or `batched` with a NULL batch id for A1 overflow), the error is logged, and the next tick retries.
 - **Results unavailable** (more than 29 days old) or a batch stuck `in_progress` for more than 48 h: mark it `failed` and reset its `batched` articles to `none`.
 
 **Lazy / on open (A2).** When the reader mounts with `aiAvailable`, `enrichStatus ∈ {none, queued, batched}` and the article's `status !== 'pending_review'`, `ArticleProvider` calls `POST /api/articles/[id]/enrich` once and shows "Generating…" in the summary and tags sections. `failed` is not retried automatically; the panel shows Retry.
@@ -552,7 +563,7 @@ Enrich one article now (A2, Generate, Regenerate, Retry).
 }
 ```
 
-- The route calls `enrichArticle(id, { force, manual: true })` and returns its result (§2.5, steps 1–9). `force=false` on a `done` article returns the stored fields with `cached: true` and makes no call. In Session 3 the run is deduplicated through `inFlight`; from Session 4 the route calls `enrichNow(id, { force })`, which also pulls the article out of the live queue. A manual call resets `enrich_attempts` to 0 when the run starts (step 8, after the 409 and cached checks), so Retry always works.
+- The route calls `enrichArticle(id, { force, manual: true })` and returns its result (§2.5, steps 1–9). `force=false` on a `done` article returns the stored fields with `cached: true` and makes no call. In Session 3 the run is deduplicated through `inFlight`; from Session 4 the route calls `enrichNow(id, { force })`, which also pulls the article out of the live queue and always runs with `manual: true`. A manual call resets `enrich_attempts` to 0 when the run starts (step 8, after the 409 and cached checks), so Retry always works.
 - `aiTags` is parsed with `parseAiTags` (`src/lib/text-utils.ts`). The response type is `EnrichArticleResponse` in `src/types/index.ts`.
 - Errors (status writes as in §2.5):
   - **404** unknown article, or the article was deleted during a call that succeeded (a failed call returns its own error, §2.5 step 9).
@@ -595,7 +606,7 @@ The Settings UI calls it with `dryRun: true`, shows the estimate in a confirm di
     queued: number;
     running: number;
   }
-  waitingForBatch: number; // none + batch-policy (+ A1 overflow)
+  waitingForBatch: number; // none + batch-policy, plus A1 overflow (batched with a NULL batch id)
   batches: Array<{
     id: number;
     status: string;
@@ -603,9 +614,11 @@ The Settings UI calls it with `dryRun: true`, shows the estimate in a confirm di
     submittedAt: string;
     endedAt: string | null;
   }>; // last 10
-  failed: number; // attempts >= 3
+  failed: number; // status failed with attempts >= ENRICH_MAX_ATTEMPTS
 }
 ```
+
+All counts are DB counts by `enrich_status` (`queue.queued` and `queue.running` included), not the in-memory queue's size. `batches` is empty until Session 5. The response type lives in `src/types/index.ts`. The route ships in Session 4.
 
 ### Settings
 
@@ -648,15 +661,15 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 ## 7. Edge cases
 
 1. **No API key** at ingestion: the hook does nothing. Once a key is added, the sweep enriches `auto` articles from the last 14 days; anything older goes through the backfill.
-2. **Article with no content** (PDF stub, failed extraction): status `failed`, attempts = 3, never retried automatically. OCR at import is synchronous: `POST /api/upload` and the PDF branch of `POST /api/articles/parse` call the hook after the OCR attempt, so a successful OCR is enriched normally and a failed one ends here. Content is filled **later** only by an OCR retry from the reader's banner, the PDF branch of `POST /api/ai/clean` (articles with `originalFilePath`). After a successful retry, that branch resets the status to `none` and attempts to 0 and calls `onArticlesIngested([id])`.
-3. **AI cleanup or reformat** rewrites the content after enrichment: no automatic re-enrichment in v1. The user can Regenerate. Listed out of scope. **Exception:** the PDF OCR retry in edge case 2, which fills content that was empty, does re-enter the hook.
+2. **Article with no content** (PDF stub, failed extraction): status `failed`, attempts = 3, never retried automatically. OCR at import is synchronous: `POST /api/upload` and the PDF branch of `POST /api/articles/parse` call the hook after the OCR attempt, so a successful OCR is enriched normally and a failed one ends here. Content is filled **later** only by an OCR retry from the reader's banner, the PDF branch of `POST /api/ai/clean` (articles with `originalFilePath`). After a successful retry, if the article is `failed` or `none`, that branch resets the status to `none` and attempts to 0 and calls `onArticlesIngested([id])`.
+3. **AI cleanup or reformat** rewrites the content after enrichment: no automatic re-enrichment in v1. The user can Regenerate. Listed out of scope. **Exception:** the PDF OCR retry in edge case 2, which fills content that was empty, does re-enter the hook, but only for an article that is `failed` or `none` (§2.5).
 4. **Newsletter pending review**: never enriched until its sender is approved, by any path. The ingestion hook skips it, the on-open trigger (A2) skips it even though the reader can display it, `POST /api/articles/[id]/enrich` returns 409, and the backfill skips it. Rejected senders' articles are deleted, so they are never enriched.
 5. **Batch result arrives for an article enriched live in the meantime**: ignored (§2.5).
 6. **Batch result arrives for a deleted article**: ignored; there's no row to update.
 7. **Source policy changed while articles wait**: the policy is resolved at each tick, so changing `batch` to `auto` moves waiting articles to the auto sweep (within its 14-day window) or leaves them for lazy enrichment on open. Already submitted batches finish normally.
 8. **Model override names a retired model**: fall back to the default and warn (§2.2).
 9. **Invalid tool payload** (schema mismatch, `max_tokens` stop): the attempt fails and nothing is stored. Three failures stop automatic retries.
-10. **Restart mid-call**: the recovery tick resets `running` to `none`. A call that completed at Anthropic but wasn't written is paid twice. That's accepted.
+10. **Restart mid-call**: startup recovery resets `running` to `none`, or to `done` when the article already has a summary (§2.5). A call that completed at Anthropic but wasn't written is paid twice. That's accepted.
 11. **Readwise first sync of thousands of documents**: A1 routes them to batch. Readwise summaries already present in `excerpt` are unaffected.
 12. **Very long document under Haiku** (200K window): budget = min(100K, setting), so it's more likely truncated; the truncation note is shown.
 13. **Language set to `fr`, article in English**: the summary is in French, tags in English, and the index in English (original language) with English equivalents.
@@ -665,6 +678,8 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 16. **Settings validation**: invalid numbers or an invalid language code → 422 from the settings route. `PATCH /api/settings` saves keys one at a time (existing behaviour), so keys listed before the invalid one in the same request are already saved. Tests don't assert atomicity.
 17. **Regenerate fails** (`force=true` on a `done` article, any 502/503/422): the article stays `done` with its previous summary, tags and index, `enrich_attempts` unchanged, and the route returns the error (§2.5, step 9).
 18. **No API key on `POST /enrich`**: 503, nothing written (§2.5, step 5).
+19. **API key removed while articles are queued**: each worker run fails with a 503 before any write, and the worker puts the article back to `none` (§2.5, live queue). The sweep does nothing until a key is configured again.
+20. **Provider outage or bad key**: the sweep retries `failed` articles every tick with no backoff, so they can reach 3 attempts in 15 minutes and stop. Accepted for v1 (§2.1); the backfill with `scope: 'missing'` recovers them.
 
 ---
 
@@ -683,7 +698,7 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 
 - `@anthropic-ai/sdk` 1.3.0 (already installed). Checked 2026-11-06: `messages.batches.create`, `retrieve` and `results()` (returns a `JSONLDecoder` stream of `MessageBatchIndividualResponse`) are present, and `ToolChoiceTool` (`{ type: 'tool', name }`) is in the message types; no upgrade needed.
 - `node-cron` (already used by the feed and newsletter schedulers).
-- Existing: `models.ts` (`ANTHROPIC_MODELS`, `contextWindow`, `CHARS_PER_TOKEN`), `pricing.ts`, `ai-usage.ts` (`trackAiCall`), `db-helpers.ts` (`getArticleTagVocabulary`), `markdown-renderer.ts`, `concurrency.ts`.
+- Existing: `models.ts` (`ANTHROPIC_MODELS`, `contextWindow`, `CHARS_PER_TOKEN`), `pricing.ts`, `ai-usage.ts` (`trackAiCall`), `db-helpers.ts` (`getArticleTagVocabulary`), `markdown-renderer.ts`. `concurrency.ts` (`runWithConcurrency`) is not used: the live queue is new code (§2.5).
 
 ---
 
@@ -719,11 +734,14 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 
 **Execution paths** (integration):
 
-- The hook at each of the 7 sites calls `onArticlesIngested` (spy), with the right ids; `pending_review` newsletters are skipped and approval enqueues them. Approval moves only the sender's `pending_review` articles (an already-`archived` article of the same sender keeps its status) and passes only those ids.
-- OCR retry: a PDF whose import OCR failed is `failed` with attempts = 3; a successful `POST /api/ai/clean` on it resets it to `none` / 0 and calls the hook.
-- A1: 30 ids in one run with auto policy → none enqueued, all submitted in the next batch tick.
+- The hook at each of the 7 sites calls `onArticlesIngested` (spy), with the right ids; `pending_review` newsletters are skipped and approval enqueues them; `pollFeed` called directly by `POST /api/feeds/poll` calls it too; a newsletter poll interrupted by a lost connection still passes the ids inserted before the break. Approval moves only the sender's `pending_review` articles (an already-`archived` article of the same sender keeps its status) and passes only those ids.
+- OCR retry: a PDF whose import OCR failed is `failed` with attempts = 3; a successful `POST /api/ai/clean` on it resets it to `none` / 0 and calls the hook; the same call on a `done` PDF leaves its status unchanged and does not call the hook.
+- A1: 30 ids in one run with auto policy → none enqueued, all `batched` with a NULL batch id, and the sweep does not select them (Session 4); all submitted in the next batch tick (Session 5).
 - Deduplication: two concurrent `POST /enrich` → one Claude call (Session 3, through `inFlight`); a `POST /enrich` for a queued article removes it from the queue and runs it once (Session 4, `enrichNow`).
-- Sweep: respects attempts < 3 and the 14-day window; recovery resets `queued`/`running`.
+- Sweep: respects attempts < 3 and the 14-day window, and does nothing without an API key; recovery (at init, before the cron) resets `queued`/`running` to `none`, or to `done` when the article has a summary, and leaves `batched` alone.
+- Queue (Session 4): a worker whose `enrichArticle` rejects before step 8 (no API key) leaves the article `none` with attempts unchanged; enqueuing the same id twice runs it once; two module instances (`vi.resetModules()`) share the queue and `inFlight`; `enrichNow` on a `failed` article resets attempts (`manual: true`). Tests await background runs with `drainEnrichQueue()`.
+- Background switch: with `ENRICH_BACKGROUND_DISABLED=true` the hook enqueues nothing and the scheduler does not start, and `POST /enrich` still works.
+- `GET /api/ai/enrich/status` (Session 4): the counts match the DB by status, with A1 overflow counted in `waitingForBatch`.
 - Batch: submit sets `batched` + batch id; result `succeeded` writes; result for an article enriched live in the meantime is ignored; `expired` → `none`, attempts + 1; `ai_usage` rows carry the batch feature and the discount applies in `computeCost`.
 - `POST /api/articles/[id]/enrich` (Session 3): cached path, `force` path, empty body accepted, 404/409 (`pending_review`)/422/502/503, with the status writes of §5.
 - Backfill: `dryRun` returns the estimate with no batch created; scopes select the right rows; `pending_review` articles are excluded.
@@ -737,7 +755,7 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 
 Each session follows the mandatory steps in `CLAUDE.md` (CHANGELOG, module registry, TECH_DEBT). Sessions 1–2 are worth shipping on their own and should go first, before any enrichment code.
 
-**Deploy hold for Sessions 4–6 (decided 2026-11-06).** `main` auto-deploys on merge. Once Session 4 is deployed, the ingestion hook writes markdown summaries, and the panel would show them as plain text (literal `**`) until Session 6 renders markdown. So Sessions 4, 5 and 6 are not deployed one by one. Either keep them on a long-lived integration branch (`feat/enrichment-s4-s6`) and merge it to `main` once Session 6 passes, or merge each to `main` with the human holding Deploy until Session 6 lands. The human picks one when Session 4 starts. Sessions 3 and earlier deploy normally.
+**Deploy hold for Sessions 4–6 (decided 2026-11-06).** `main` auto-deploys on merge. Once Session 4 is deployed, the ingestion hook writes markdown summaries, and the panel would show them as plain text (literal `**`) until Session 6 renders markdown. So Sessions 4, 5 and 6 are not deployed one by one. They go on a long-lived integration branch, `feat/enrichment-s4-s6`, merged to `main` once Session 6 passes (decided 2026-11-10). Holding Deploy by hand was rejected: an auto-merged Dependabot PR or a hotfix would ship Session 4 early. Sessions 3 and earlier deploy normally.
 
 **Session 1 — Safe migration runner + FTS self-heal (P1, P2)**
 → **Opus, high effort.** Data-loss risk; atomicity and pragma handling are subtle.
@@ -762,10 +780,12 @@ Covers migrations B and C (one file or two, §4), types, Zod schemas (lenient co
 - The run costs about $0.35 on Sonnet 5 and needs `ANTHROPIC_API_KEY` in `.env`. The key may be stored only in the settings DB (encrypted `anthropic_api_key`); never read or decrypt it from there. If it isn't in `.env`, stop and ask the human; don't skip the trial.
 
 **Session 4 — Ingestion hook, live queue, scheduler**
-→ **Sonnet, medium effort.** Follows the existing scheduler and concurrency patterns.
-Covers the live queue and `enrichNow` (built on Session 3's `enrichArticle`; the route switches to `enrichNow`), `onArticlesIngested` at all 7 sites (with `.returning()` on the feed and newsletter poller inserts, and the approve branch filtered on `pending_review`), the OCR-retry re-entry in `POST /api/ai/clean`, removal of `scheduleConceptIndex`, the queue with deduplication, `enrichment-scheduler.ts` (recovery, auto sweep), A1, and `GET /api/ai/enrich/status`.
+→ **Sonnet, medium effort.** Follows the existing scheduler pattern; the queue is new code.
+Covers the live queue and `enrichNow` (built on Session 3's `enrichArticle`; the route switches to `enrichNow`), `onArticlesIngested` at all 7 sites (with `.returning()` on the feed and newsletter poller inserts, the hook on every exit path of the pollers, and the approve branch filtered on `pending_review`), the OCR-retry re-entry in `POST /api/ai/clean` (only from `failed` or `none`), removal of `scheduleConceptIndex`, the queue with deduplication, the `queued` → `none` reset and `drainEnrichQueue`, `enrichment-scheduler.ts` (recovery at init, auto sweep), A1 (overflow stored as `batched` with a NULL batch id), the `ENRICH_BACKGROUND_DISABLED` switch (`playwright.config.ts`, `.env.example`, `README.md`), and `GET /api/ai/enrich/status`. The branch is `feat/enrichment-s4-s6` (deploy hold above).
 
-**Status catch-up migration (Session 4).** Between the Session 3 deploy and the Session 4–6 deploy, the old Generate button (`POST /api/ai/summarize`, `POST /api/ai/tag`) still writes `ai_summary` without touching `enrich_status`, so those articles stay `none`. Once the auto sweep runs, it would re-enrich them (a paid call) and overwrite the summary the user generated. Session 4 ships a one-statement data migration that repeats migration B's backfill for them: `UPDATE articles SET enrich_status = 'done' WHERE ai_summary IS NOT NULL AND trim(ai_summary) != '' AND enrich_status = 'none';`. It applies at the same deploy as the sweep, because Sessions 4–6 deploy together. On the long-lived branch option, this migration must sort after every migration that lands on `main` in the meantime: renumber it (file, journal entry, snapshot) when merging `main` in, or the runner applies it out of order.
+**Existing references to update (Session 4).** `__tests__/integration/sources.test.ts` and `__tests__/integration/upload.test.ts` mock `scheduleConceptIndex` from `@/lib/ai`; move them to a mock or spy of `onArticlesIngested`. `docs/modules/pdf-import.md` names `scheduleConceptIndex` in its import flow. Re-grep `scheduleConceptIndex` at session start (checked 2026-11-10: those three files, the four call sites in `parse/route.ts` and `upload/route.ts`, and its definition in `ai.ts`).
+
+**Status catch-up migration (Session 4).** Between the Session 3 deploy and the Session 4–6 deploy, the old Generate button (`POST /api/ai/summarize`, `POST /api/ai/tag`) still writes `ai_summary` without touching `enrich_status`, so those articles stay `none`. Once the auto sweep runs, it would re-enrich them (a paid call) and overwrite the summary the user generated. Session 4 ships a one-statement data migration that repeats migration B's backfill for them: `UPDATE articles SET enrich_status = 'done' WHERE ai_summary IS NOT NULL AND trim(ai_summary) != '' AND enrich_status = 'none';`. It applies at the same deploy as the sweep, because Sessions 4–6 deploy together. Generate it with `drizzle-kit generate --custom`, as `0023` was. On the integration branch, this migration must sort after every migration that lands on `main` in the meantime: when merging `main` in, renumber it (file, journal entry, snapshot) and set its journal `when` later than every migration from `main`. The runner treats a migration whose `when` is not newer than the latest applied one as already applied and skips it with only a warning (`scripts/migrate-runner.mjs`), so a stale `when` means the catch-up never runs on a DB that already has the newer migration.
 
 **Session 5 — Batch path + backfill**
 → **Sonnet, high effort.** Asynchronous lifecycle with stale-result handling.
