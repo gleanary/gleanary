@@ -221,6 +221,7 @@ function prepareRun(
     // Never retried by the sweep; a `done` article keeps its result (step 9 rule).
     if (!wasDone)
       writeEnrichStatus(id, { enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS });
+    logger.info({ event: 'enrich_no_content', articleId: id }, 'Article has no content to enrich');
     throw new ValidationError('Article has no content to analyze');
   }
   return {
@@ -285,11 +286,44 @@ export function enrichmentColumns(
 }
 
 /**
+ * Releases a `queued` article whose run could not start: steps 2–5 throw before any status
+ * write (deleted article, pending review, no API key), which would leave the row `queued`
+ * for good, since the sweep reads only `none` and `failed`. Back to `none`, attempts
+ * untouched; a row that is no longer `queued` (deleted, or `failed` by step 6's no-content
+ * write) is left alone.
+ */
+function releaseQueued(id: number, error: unknown): void {
+  let reset = false;
+  try {
+    reset =
+      db
+        .update(articles)
+        .set({ enrichStatus: 'none' })
+        .where(and(eq(articles.id, id), eq(articles.enrichStatus, 'queued')))
+        .run().changes > 0;
+  } catch (writeError) {
+    // A locked or closed DB: the caller still gets the run's own error, not this one
+    logger.error(
+      { err: writeError, event: 'enrich_queue_release_failed', articleId: id },
+      'Queued article could not be released',
+    );
+    return;
+  }
+  if (reset) {
+    logger.warn(
+      { err: error, event: 'enrich_queue_run_failed', articleId: id },
+      'Queued enrichment could not start; article reset to none',
+    );
+  }
+}
+
+/**
  * Enriches one article: summary, tags and concept index from one Claude call (§2.5, single
  * run). Everything that enriches goes through here: `enrichNow` (the route, `manual: true`)
  * and the live queue's workers (the hook and the sweep). Nothing is awaited before the run is
  * registered in the in-flight map, so two concurrent calls for one article share one Claude
- * call. No status write touches `updated_at`.
+ * call. A `queued` article whose run can't start is released to `none` before the throw. No
+ * status write touches `updated_at`.
  * @param id - Article id
  * @param options - `force` regenerates a `done` article; `manual` resets the attempt count
  * @returns The enriched view and whether it came from the stored result
@@ -304,10 +338,13 @@ export async function enrichArticle(
   const running = inFlight.get(id);
   if (running) return running;
 
-  const prepared = prepareRun(id, {
-    force: options.force ?? false,
-    manual: options.manual ?? false,
-  });
+  let prepared: ReturnType<typeof prepareRun>;
+  try {
+    prepared = prepareRun(id, { force: options.force ?? false, manual: options.manual ?? false });
+  } catch (error) {
+    releaseQueued(id, error);
+    throw error;
+  }
   if ('cached' in prepared) return prepared.cached;
 
   const run: Promise<EnrichResult> = runEnrichment(prepared.input).finally(() => {
@@ -317,22 +354,26 @@ export async function enrichArticle(
   return run;
 }
 
-/** Steps 8–9 of §2.5: mark running, call, write the result or record the failure. */
+/**
+ * Steps 8–9 of §2.5: mark running, call, write the result or record the failure. Every
+ * failure is logged here (`enrich_failed`; `enrich_status_write_failed` too when the failure
+ * itself could not be recorded), so the worker has nothing left to log.
+ */
 async function runEnrichment(input: RunInput): Promise<EnrichResult> {
   const { id } = input;
   let model = 'unknown';
 
-  db.update(articles)
-    .set({
-      enrichStatus: 'running',
-      enrichBatchId: null,
-      ...(input.manual && { enrichAttempts: 0 }),
-    })
-    .where(eq(articles.id, id))
-    .run();
-
   let updated: ViewRow | undefined;
   try {
+    db.update(articles)
+      .set({
+        enrichStatus: 'running',
+        enrichBatchId: null,
+        ...(input.manual && { enrichAttempts: 0 }),
+      })
+      .where(eq(articles.id, id))
+      .run();
+
     model = resolveEnrichPolicy(input.sourceType).model;
     const language = getConfig('enrich_language') || 'en';
     const vocabulary = getArticleTagVocabulary(id);
@@ -370,12 +411,21 @@ async function runEnrichment(input: RunInput): Promise<EnrichResult> {
       .returning(VIEW_COLUMNS)
       .get();
   } catch (error) {
-    const attempts = input.wasDone
-      ? writeEnrichStatus(id, { enrichStatus: 'done' })
-      : writeEnrichStatus(id, {
-          enrichStatus: 'failed',
-          enrichAttempts: sql`${articles.enrichAttempts} + 1`,
-        });
+    let attempts: number | null = null;
+    try {
+      attempts = input.wasDone
+        ? writeEnrichStatus(id, { enrichStatus: 'done' })
+        : writeEnrichStatus(id, {
+            enrichStatus: 'failed',
+            enrichAttempts: sql`${articles.enrichAttempts} + 1`,
+          });
+    } catch (writeError) {
+      // A locked or closed DB: the row keeps its status until the next startup recovery
+      logger.error(
+        { err: writeError, event: 'enrich_status_write_failed', articleId: id },
+        'Enrichment failure could not be recorded',
+      );
+    }
     logger.warn(
       {
         err: error,
@@ -444,29 +494,15 @@ export function drainEnrichQueue(): Promise<void> {
 }
 
 /**
- * One worker run. Errors are logged, never thrown. `enrichArticle` throws before any write
- * when it can't start (no API key, pending review, deleted article), which would leave the
- * row `queued` for good, since the sweep reads only `none` and `failed`: such a row goes back
- * to `none`, attempts untouched. A failed call already wrote `failed` and logged it.
+ * One worker run. Errors are never thrown, and both outcomes are already logged: a failed
+ * call by the run (`enrich_failed`), a run that could not start by `enrichArticle`'s release
+ * of the `queued` row (`enrich_queue_run_failed`).
  */
 async function runQueued(id: number): Promise<void> {
   try {
     await enrichArticle(id);
-  } catch (error) {
-    const reset =
-      db
-        .update(articles)
-        .set({ enrichStatus: 'none' })
-        .where(and(eq(articles.id, id), eq(articles.enrichStatus, 'queued')))
-        .run().changes > 0;
-    if (reset) {
-      logger.warn(
-        { err: error, event: 'enrich_queue_run_failed', articleId: id },
-        'Queued enrichment could not start; article reset to none',
-      );
-    } else {
-      logger.debug({ event: 'enrich_queue_run_failed', articleId: id }, 'Queued enrichment failed');
-    }
+  } catch {
+    // Already logged (see above and `runEnrichment`)
   }
 }
 
@@ -478,8 +514,8 @@ function pumpQueue(): void {
     state.running += 1;
     void runQueued(id)
       .catch((error: unknown) => {
-        // The reset write inside runQueued can itself fail (locked or closed DB): a
-        // fire-and-forget rejection would otherwise take the process down.
+        // runQueued swallows the run's errors; anything else escaping it (a bug) would
+        // otherwise be a fire-and-forget rejection that takes the process down.
         logger.error(
           { err: error, event: 'enrich_queue_worker_crashed', articleId: id },
           'Enrichment worker crashed',

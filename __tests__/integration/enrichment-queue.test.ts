@@ -214,7 +214,6 @@ describe('live enrichment queue', () => {
       const warn = vi.spyOn(logger, 'warn');
       const id = seed({ enrichStatus: 'failed', enrichAttempts: 1 }).id;
       enqueueForEnrichment([id]);
-      expect(row(id).enrichStatus).toBe('queued');
       await drainEnrichQueue();
       expect(row(id)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
       expect(claudeCalls).toBe(0);
@@ -224,21 +223,53 @@ describe('live enrichment queue', () => {
       );
     });
 
+    it('logs a run whose status writes throw, and frees the worker slot', async () => {
+      const error = vi.spyOn(logger, 'error');
+      const warn = vi.spyOn(logger, 'warn');
+      const id = seed().id;
+      // The first write marks the article queued; the run's `running` write and the
+      // failure write that follows both hit a locked DB
+      const db = dbMock.mock.db!;
+      const update = db.update.bind(db);
+      let writes = 0;
+      vi.spyOn(db, 'update').mockImplementation((table) => {
+        if (++writes >= 2) throw new Error('database is locked');
+        return update(table);
+      });
+      enqueueForEnrichment([id]);
+      await drainEnrichQueue();
+      expect(enrichQueueStats()).toEqual({ waiting: 0, running: 0 });
+      expect(row(id).enrichStatus).toBe('queued');
+      expect(claudeCalls).toBe(0);
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_status_write_failed', articleId: id }),
+        expect.any(String),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_failed', articleId: id, attempts: null }),
+        expect.any(String),
+      );
+    });
+
     it('survives a reset write that throws: logged, the worker slot is freed', async () => {
       vi.stubEnv('ANTHROPIC_API_KEY', '');
       const error = vi.spyOn(logger, 'error');
       const id = seed().id;
-      enqueueForEnrichment([id]);
-      // The worker's run has already rejected (no key); its reset UPDATE runs in a later
-      // microtask and hits this.
-      vi.spyOn(dbMock.mock.db!, 'update').mockImplementationOnce(() => {
-        throw new Error('database is locked');
+      // The first write marks the article queued; the worker's run rejects at once (no
+      // key) and its reset is the second write, still inside enqueueForEnrichment
+      const db = dbMock.mock.db!;
+      const update = db.update.bind(db);
+      let writes = 0;
+      vi.spyOn(db, 'update').mockImplementation((table) => {
+        if (++writes === 2) throw new Error('database is locked');
+        return update(table);
       });
+      enqueueForEnrichment([id]);
       await drainEnrichQueue();
       expect(enrichQueueStats()).toEqual({ waiting: 0, running: 0 });
       expect(row(id).enrichStatus).toBe('queued');
       expect(error).toHaveBeenCalledWith(
-        expect.objectContaining({ event: 'enrich_queue_worker_crashed', articleId: id }),
+        expect.objectContaining({ event: 'enrich_queue_release_failed', articleId: id }),
         expect.any(String),
       );
     });
@@ -289,6 +320,26 @@ describe('live enrichment queue', () => {
       expect(result.article.enrichStatus).toBe('done');
       expect(statuses([a!, b!, c!])).toEqual(['done', 'done', 'done']);
       expect(claudeCalls).toBe(3);
+    });
+
+    it('puts a waiting article back to none, attempts unchanged, when its run rejects before it starts', async () => {
+      holdClaude(countCall);
+      const warn = vi.spyOn(logger, 'warn');
+      const [a, b, c] = seedMany(3, { enrichAttempts: 1 });
+      onArticlesIngested([a!, b!, c!]);
+      await tick();
+      expect(row(c!).enrichStatus).toBe('queued');
+
+      // The key goes away while c waits: the manual run can't start, and c is no longer in
+      // the queue, so nothing else would release it
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+      clearSettingsCache();
+      await expect(enrichNow(c!, { force: false })).rejects.toMatchObject({ statusCode: 503 });
+      expect(row(c!)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_queue_run_failed', articleId: c }),
+        expect.any(String),
+      );
     });
 
     it('joins the in-flight run of an article a worker is already enriching', async () => {
