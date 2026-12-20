@@ -444,7 +444,7 @@ test.describe('Context panel (desktop side sheet)', () => {
     const summary = summarySection(page);
     const settingsHint = summary.getByRole('link', { name: /add an anthropic api key/i });
     const generating = summary.getByRole('status');
-    const generate = summary.getByRole('button', { name: 'Generate' });
+    const generate = summary.getByRole('button', { name: 'Generate', exact: true });
     await expect(settingsHint.or(generating).or(generate).first()).toBeVisible();
     if (await settingsHint.isVisible()) {
       await expect(settingsHint).toHaveAttribute('href', '/settings');
@@ -454,7 +454,7 @@ test.describe('Context panel (desktop side sheet)', () => {
 
   /** Clicks Generate: the on-open trigger is off under ENRICH_BACKGROUND_DISABLED. */
   async function generate(page: Page) {
-    await summarySection(page).getByRole('button', { name: 'Generate' }).click();
+    await summarySection(page).getByRole('button', { name: 'Generate', exact: true }).click();
   }
 
   test('Generate on an unenriched RSS article shows Generating…, then the summary and tags, without a reload', async ({
