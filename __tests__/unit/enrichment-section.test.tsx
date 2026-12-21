@@ -352,6 +352,30 @@ describe('EnrichmentSection', () => {
       await waitFor(() => expect(calls('/api/ai/enrich/status')).toHaveLength(2));
     });
 
+    it('Close after a submit resets the dialog, so it reopens on a fresh selection', async () => {
+      defaultHandlers({
+        '/api/ai/enrich/backfill': () =>
+          json({ articleCount: 2, estimatedCostUsd: { min: 0.1, max: 0.2 }, submittedBatches: 1 }),
+      });
+      renderSection();
+      await waitFor(() => expect(calls('/api/ai/enrich/status')).toHaveLength(1));
+
+      let dialog = openDialog();
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Estimate' }));
+      });
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+      });
+      fireEvent.click(within(dialog).getByTestId('enrich-backfill-close'));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      dialog = openDialog();
+      expect(within(dialog).queryByTestId('enrich-backfill-result')).toBeNull();
+      expect(within(dialog).queryByTestId('enrich-backfill-estimate')).toBeNull();
+      expect(within(dialog).getByRole('button', { name: 'Estimate' })).toBeTruthy();
+    });
+
     it('sends the chosen scope and source types, and a changed selection needs a new estimate', async () => {
       defaultHandlers({
         '/api/ai/enrich/backfill': () =>

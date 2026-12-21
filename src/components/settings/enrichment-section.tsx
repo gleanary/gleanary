@@ -422,14 +422,16 @@ function BackfillDialog({ onSubmitted }: { onSubmitted: () => void }) {
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) reset();
-      }}
-    >
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => {
+          // Reset on open, not on close: every close path then starts the next run fresh.
+          reset();
+          setOpen(true);
+        }}
+      >
         Enrich existing articles…
       </Button>
       <DialogContent>
@@ -504,7 +506,7 @@ function BackfillDialog({ onSubmitted }: { onSubmitted: () => void }) {
 
         <DialogFooter>
           {result ? (
-            <Button size="sm" onClick={() => setOpen(false)}>
+            <Button size="sm" data-testid="enrich-backfill-close" onClick={() => setOpen(false)}>
               Close
             </Button>
           ) : (
