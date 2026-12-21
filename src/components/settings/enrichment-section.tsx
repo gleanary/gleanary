@@ -13,7 +13,11 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { SettingEntry } from '@/components/settings/settings-page';
-import { ENRICH_OUTPUT_TOKENS_ESTIMATE, estimateEnrichInputTokens } from '@/lib/enrichment-core';
+import {
+  ENRICH_BATCH_MAX_AGE_DAYS_LIMIT,
+  ENRICH_OUTPUT_TOKENS_ESTIMATE,
+  estimateEnrichInputTokens,
+} from '@/lib/enrichment-core';
 import { ANTHROPIC_MODELS, ENRICH_MODEL_IDS } from '@/lib/models';
 import { SETTINGS_SCHEMA } from '@/lib/settings-schema';
 import {
@@ -304,7 +308,7 @@ export function EnrichmentSection({ settings, onChange }: EnrichmentSectionProps
           <Input
             type="number"
             min={1}
-            max={30}
+            max={ENRICH_BATCH_MAX_AGE_DAYS_LIMIT}
             value={value('enrich_batch_max_age_days')}
             onChange={(e) => onChange('enrich_batch_max_age_days', e.target.value)}
             aria-label="Maximum days before a batch is submitted"

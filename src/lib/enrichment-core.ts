@@ -38,6 +38,20 @@ export const ENRICH_MAX_TOKENS = 4096;
 /** Failed attempts after which automatic retries stop (the sweep; set outright for no content). */
 export const ENRICH_MAX_ATTEMPTS = 3;
 
+/**
+ * The background paths (the auto sweep, the scheduler's batch submit) only look this far
+ * back, so a newly added key or a source switched to a background mode doesn't enrich the
+ * whole history. The backfill reaches older articles.
+ */
+export const ENRICH_WINDOW_DAYS = 14;
+
+/**
+ * Largest `enrich_batch_max_age_days`: the age trigger needs a candidate older than it, and a
+ * never-attempted candidate leaves the window at `ENRICH_WINDOW_DAYS`. The 3-day margin lets
+ * the submit ride out an outage (failed creates, a bad key) before the articles age out.
+ */
+export const ENRICH_BATCH_MAX_AGE_DAYS_LIMIT = ENRICH_WINDOW_DAYS - 3;
+
 /** Fraction of the model's context window the input may use (§2.4). */
 const CONTEXT_FRACTION = 0.5;
 

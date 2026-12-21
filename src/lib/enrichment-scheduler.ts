@@ -11,13 +11,12 @@ import {
   enqueueForEnrichment,
   enrichCandidateWhere,
   isEnrichBackgroundDisabled,
+  savedInEnrichWindow,
 } from '@/lib/enrichment';
 import { pollBatches, submitDueBatch } from '@/lib/enrichment-batch';
 
 /** Articles the auto sweep queues per tick. */
 export const ENRICH_SWEEP_LIMIT = 50;
-/** The sweep only looks this far back, so a newly added key doesn't enrich the whole history. */
-export const ENRICH_SWEEP_WINDOW_DAYS = 14;
 const SWEEP_CRON = '*/5 * * * *';
 
 /** The cron task is process-wide like the queue (see `global-state.ts`). */
@@ -72,7 +71,7 @@ export function sweepAutoEnrichment(): number {
     .where(
       and(
         enrichCandidateWhere(sourceTypesWithMode(getConfig, 'auto'), ['none', 'failed']),
-        sql`${articles.savedAt} >= datetime('now', ${`-${ENRICH_SWEEP_WINDOW_DAYS} days`})`,
+        savedInEnrichWindow(),
       ),
     )
     .orderBy(desc(articles.savedAt))

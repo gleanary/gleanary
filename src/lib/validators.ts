@@ -23,6 +23,7 @@ import {
   DRAFT_MODEL_IDS,
   ENRICH_MODEL_IDS,
 } from '@/lib/models';
+import { ENRICH_BATCH_MAX_AGE_DAYS_LIMIT } from '@/lib/enrichment-core';
 import { MODEL_PRICING, normalizeModelId } from '@/lib/pricing';
 import type { RouteContext } from '@/types';
 import { ENCRYPTED_KEYS } from '@/lib/settings-schema';
@@ -434,7 +435,12 @@ const settingValueValidators: Partial<Record<string, z.ZodType>> = {
   enrich_language: z.string().regex(/^[a-z]{2}$/, 'Expected a two-letter ISO 639-1 code'),
   ...enrichPerSourceValidators,
   enrich_batch_min_articles: z.coerce.number().int().min(1).max(500).transform(String),
-  enrich_batch_max_age_days: z.coerce.number().int().min(1).max(30).transform(String),
+  enrich_batch_max_age_days: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(ENRICH_BATCH_MAX_AGE_DAYS_LIMIT)
+    .transform(String),
   enrich_bulk_threshold: z.coerce.number().int().min(1).max(1000).transform(String),
   enrich_max_input_tokens: z.coerce.number().int().min(10_000).max(500_000).transform(String),
 };

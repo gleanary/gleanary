@@ -1,5 +1,18 @@
 import 'server-only';
-import { and, asc, eq, inArray, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import type Anthropic from '@anthropic-ai/sdk';
 import { db } from '@/db';
 import { aiBatches, articles, sources } from '@/db/schema';
@@ -17,6 +30,7 @@ import {
   type ModelId,
 } from '@/lib/pricing';
 import {
+  ENRICH_BATCH_MAX_AGE_DAYS_LIMIT,
   ENRICH_MAX_ATTEMPTS,
   ENRICH_OUTPUT_TOKENS_ESTIMATE,
   ENRICH_TOOL_NAME,
@@ -26,7 +40,13 @@ import {
   sourceTypesWithMode,
 } from '@/lib/enrichment-core';
 import { parseAiTags } from '@/lib/text-utils';
-import { enrichCandidateWhere, enrichModelResolver, enrichmentColumns } from '@/lib/enrichment';
+import {
+  enrichCandidateWhere,
+  enrichModelResolver,
+  enrichmentColumns,
+  savedInEnrichWindow,
+} from '@/lib/enrichment';
+import { globalSingleton } from '@/lib/global-state';
 import type { AiBatch, EnrichBackfillScope, SourceType } from '@/types';
 
 /**
@@ -99,14 +119,40 @@ function batchedIn(batchId: number): SQL {
 /**
  * The articles the scheduler's batch submit picks up: `none` articles (under the attempt cap,
  * not pending review) whose source resolves to `batch`, plus the A1 overflow (`batched` with
- * a NULL batch id).
+ * a NULL batch id). Only a never-attempted article must be saved within `ENRICH_WINDOW_DAYS`
+ * (a source switched to `batch` doesn't submit its history): one a batch released for a
+ * retry, or the overflow (already marked `batched`), is taken whatever its age, else a batch
+ * that comes back after the window would strand it.
  * @returns The `WHERE` predicate on `articles`
  */
 export function batchCandidateWhere(): SQL {
   return or(
-    enrichCandidateWhere(sourceTypesWithMode(getConfig, 'batch'), ['none']),
+    and(
+      enrichCandidateWhere(sourceTypesWithMode(getConfig, 'batch'), ['none']),
+      or(savedInEnrichWindow(), gt(articles.enrichAttempts, 0)),
+    ),
     and(eq(articles.enrichStatus, 'batched'), isNull(articles.enrichBatchId)),
   )!;
+}
+
+/** Process-wide tail of the batch submit chain (see `serializeSubmit`). */
+const SUBMIT_CHAIN_KEY = Symbol.for('gleanary.enrich.batchSubmitChain');
+
+/**
+ * Runs batch submits one at a time, process-wide. A submit only marks its articles `batched`
+ * after the awaited create call, so two overlapping submits (a scheduler tick during a
+ * backfill, two backfill requests) would both read the same articles as free and send and pay
+ * for them twice. Serialized, the later submit reads after the earlier one has stamped, and
+ * `SUBMITTABLE_SQL` leaves those articles out.
+ * @param run - The submit
+ * @returns The submit's result
+ */
+function serializeSubmit<T>(run: () => Promise<T>): Promise<T> {
+  const chain = globalSingleton(SUBMIT_CHAIN_KEY, () => ({ tail: Promise.resolve() }));
+  const result = chain.tail.then(run);
+  const settled = () => undefined;
+  chain.tail = result.then(settled, settled);
+  return result;
 }
 
 /** Options of `submitBatch` and `submitBatches`. */
@@ -128,7 +174,8 @@ export interface SubmitBatchOptions {
  * longer matches `options.where`, is not sent. The same check runs again when the articles
  * are stamped after the awaited create, together with an `enrichedAt` check against the time
  * the rows were read, so an article a live run took or finished meanwhile keeps its live
- * result in any backfill scope, including a `done` article under `all`.
+ * result in any backfill scope, including a `done` article under `all`. Submits run one at a
+ * time (`serializeSubmit`), so another submit's articles are never sent twice.
  * @param ids - At most `BATCH_MAX_REQUESTS` article ids
  * @param options - See `SubmitBatchOptions`
  * @returns The batch row id and the request counts
@@ -142,6 +189,14 @@ export async function submitBatch(
     throw new Error(`submitBatch: at most ${BATCH_MAX_REQUESTS} articles per batch`);
   }
   if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0 };
+  return serializeSubmit(() => submitBatchNow(ids, options));
+}
+
+/** `submitBatch`'s body: read → create → stamp. Call only through `serializeSubmit`. */
+async function submitBatchNow(
+  ids: number[],
+  options: SubmitBatchOptions,
+): Promise<SubmitBatchResult> {
   const client = getAnthropicClient();
 
   // Read cutoff for the stamp: an article enriched after this was finished by a live run.
@@ -261,7 +316,7 @@ export async function submitBatch(
   if (created.moved > 0) {
     logger.info(
       { event: 'enrich_batch_moved', batchId: created.id, count: created.moved },
-      'Articles taken by a live run while the batch was being created',
+      'Articles taken by a live run or another batch while the batch was being created',
     );
   }
   logger.info(
@@ -316,7 +371,11 @@ export async function submitBatches(
 export async function submitDueBatch(): Promise<number> {
   if (!getConfig('anthropic_api_key')) return 0;
   const where = batchCandidateWhere();
-  const maxAgeDays = getNumberConfig('enrich_batch_max_age_days', 1);
+  // A value saved before the limit existed could never fire inside the window.
+  const maxAgeDays = Math.min(
+    getNumberConfig('enrich_batch_max_age_days', 1),
+    ENRICH_BATCH_MAX_AGE_DAYS_LIMIT,
+  );
   const stats = db
     .select({
       count: sql<number>`count(*)`,

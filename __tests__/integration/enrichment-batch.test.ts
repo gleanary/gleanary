@@ -35,6 +35,10 @@ import {
 const OTHER_MODEL = ENRICH_MODEL_IDS.find((id) => id !== DEFAULT_ENRICH_MODEL)!;
 const OLD_UPDATED_AT = '2020-01-01 00:00:00';
 
+/** A `savedAt` value `days` days before now, in SQLite's `datetime()` format. */
+const daysAgo = (days: number) =>
+  new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+
 const api = mockBatchApi();
 setupHandlers(...api.handlers);
 
@@ -367,6 +371,26 @@ describe('enrichment batch path', () => {
       expect(row(id).enrichStatus).toBe('none');
       expect(api.state.created).toHaveLength(0);
     });
+    it('never sends an article twice when two submits overlap (a tick during a backfill)', async () => {
+      // Each create answers a little later, so both submits are in flight together.
+      server.use(
+        http.post(BATCHES_URL, async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }),
+      );
+      const shared = [seed().id, seed().id];
+      const own = seed().id;
+
+      const [first, second] = await Promise.all([
+        submitBatch(shared),
+        submitBatch([...shared, own]),
+      ]);
+
+      const sent = api.state.created.flat().map((r) => r.custom_id);
+      expect(sent.sort()).toEqual([...shared, own].map((id) => `article-${id}`).sort());
+      expect(first.submitted + second.submitted).toBe(3);
+      for (const id of [...shared, own]) expect(row(id).enrichStatus).toBe('batched');
+    });
   });
 
   describe('submitDueBatch (scheduler step)', () => {
@@ -416,13 +440,30 @@ describe('enrichment batch path', () => {
     it('submits when the oldest candidate is older than enrich_batch_max_age_days', async () => {
       setSetting('enrich_batch_max_age_days', '2', { encrypted: false });
       clearSettingsCache();
-      seed({ savedAt: '2026-01-01 00:00:00' });
+      seed({ savedAt: daysAgo(3) });
       expect(await submitDueBatch()).toBe(1);
 
       api.state.created.length = 0;
       seed(); // a fresh one alone is not due
       expect(await submitDueBatch()).toBe(0);
       expect(api.state.created).toHaveLength(0);
+    });
+
+    it('retries an article a batch released whatever its age: the window only holds back never-attempted articles', async () => {
+      setSetting('enrich_batch_min_articles', '1', { encrypted: false });
+      clearSettingsCache();
+      const released = seed({ savedAt: daysAgo(20), enrichAttempts: 1 }).id; // errored in a batch
+      seed({ savedAt: daysAgo(20) }); // never attempted: left to the backfill
+
+      expect(await submitDueBatch()).toBe(1);
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${released}`]);
+    });
+
+    it('caps a stored enrich_batch_max_age_days above the limit, so the age trigger still fires inside the window', async () => {
+      setSetting('enrich_batch_max_age_days', '30', { encrypted: false }); // saved before the limit
+      clearSettingsCache();
+      seed({ savedAt: daysAgo(11.5) });
+      expect(await submitDueBatch()).toBe(1);
     });
 
     it('submits whatever the thresholds when an A1 overflow article waits, together with the batch-policy articles', async () => {
@@ -451,8 +492,25 @@ describe('enrichment batch path', () => {
       expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${policy}`]);
     });
 
+    it('leaves out none articles saved more than 14 days ago, but takes an overflow article whatever its age', async () => {
+      setSetting('enrich_batch_min_articles', '1', { encrypted: false });
+      clearSettingsCache();
+      seed({ savedAt: daysAgo(15) }); // out of the window: left to the backfill
+      const recent = seed({ savedAt: daysAgo(13) }).id;
+      const overflow = seed({
+        enrichStatus: 'batched',
+        enrichBatchId: null,
+        savedAt: daysAgo(30),
+      }).id;
+
+      expect(await submitDueBatch()).toBe(2);
+      expect(api.state.created[0]!.map((r) => r.custom_id).sort()).toEqual(
+        [`article-${recent}`, `article-${overflow}`].sort(),
+      );
+    });
+
     it(`submits at most ${BATCH_MAX_REQUESTS} articles per tick, oldest first`, async () => {
-      const oldest = seed({ savedAt: '2020-01-01 00:00:00' }).id;
+      const oldest = seed({ savedAt: daysAgo(1) }).id;
       for (let i = 0; i < BATCH_MAX_REQUESTS; i += 1) seed();
 
       expect(await submitDueBatch()).toBe(BATCH_MAX_REQUESTS);

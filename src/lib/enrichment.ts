@@ -11,6 +11,7 @@ import { ConflictError, ExternalServiceError, NotFoundError, ValidationError } f
 import { parseAiTags } from '@/lib/text-utils';
 import {
   ENRICH_MAX_ATTEMPTS,
+  ENRICH_WINDOW_DAYS,
   enrichmentResultSchema,
   filterEnrichTags,
   formatIndexText,
@@ -69,6 +70,14 @@ function updateEnrichByIds(
       .where(inArray(articles.id, ids.slice(i, i + ID_CHUNK_SIZE)))
       .run();
   }
+}
+
+/**
+ * `WHERE` on `articles`: saved in the last `ENRICH_WINDOW_DAYS` days.
+ * @returns The predicate
+ */
+export function savedInEnrichWindow(): SQL {
+  return sql`${articles.savedAt} >= datetime('now', ${`-${ENRICH_WINDOW_DAYS} days`})`;
 }
 
 /**
