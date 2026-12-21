@@ -72,7 +72,7 @@ export interface SubmitBatchResult {
   submitted: number;
   /**
    * Articles left out because they have no content (marked `failed`, attempts capped, unless
-   * `done` or owned by a live run).
+   * `done`). An article a live run or another batch owns is not read, so not counted.
    */
   skipped: number;
 }
@@ -109,21 +109,31 @@ export function batchCandidateWhere(): SQL {
   )!;
 }
 
+/** Options of `submitBatch` and `submitBatches`. */
+export interface SubmitBatchOptions {
+  /** The backfill: resets the attempt count. */
+  manual?: boolean;
+  /** Extra condition each article must still meet when its batch is built. */
+  where?: SQL;
+}
+
 /**
  * Submits one Message Batch for `ids`: one request per article with `custom_id`
  * `article-{id}`, the article's own model (resolved per source type) and the same prompt and
  * tool as a live call. The `ai_batches` row and the articles' `batched` status, batch id and
  * truncation flag are written in one transaction once the API has accepted the batch; a
  * create failure leaves every article as it was. An article with no content is marked
- * `failed` with the attempt cap and left out.
+ * `failed` with the attempt cap and left out. The rows are re-read when the batch is built:
+ * an article a live run or another batch has taken since `ids` was selected, or that no
+ * longer matches `options.where`, is not sent.
  * @param ids - At most `BATCH_MAX_REQUESTS` article ids
- * @param options - `manual` (the backfill) resets the attempt count
+ * @param options - See `SubmitBatchOptions`
  * @returns The batch row id and the request counts
  * @throws ExternalServiceError (503) when no API key is configured or the API refused the batch
  */
 export async function submitBatch(
   ids: number[],
-  options: { manual?: boolean } = {},
+  options: SubmitBatchOptions = {},
 ): Promise<SubmitBatchResult> {
   if (ids.length > BATCH_MAX_REQUESTS) {
     throw new Error(`submitBatch: at most ${BATCH_MAX_REQUESTS} articles per batch`);
@@ -142,7 +152,7 @@ export async function submitBatch(
     })
     .from(articles)
     .innerJoin(sources, eq(sources.id, articles.sourceId))
-    .where(inArray(articles.id, ids))
+    .where(and(inArray(articles.id, ids), SUBMITTABLE_SQL, options.where))
     .all();
 
   const language = getConfig('enrich_language') || 'en';
@@ -269,7 +279,7 @@ export interface SubmitBatchesResult {
  */
 export async function submitBatches(
   ids: number[],
-  options: { manual?: boolean } = {},
+  options: SubmitBatchOptions = {},
 ): Promise<SubmitBatchesResult> {
   const total: SubmitBatchesResult = { batches: 0, submitted: 0, skipped: 0 };
   for (let i = 0; i < ids.length; i += BATCH_MAX_REQUESTS) {
@@ -618,11 +628,6 @@ export function selectBackfillArticles(
   scope: EnrichBackfillScope,
   sourceTypes?: SourceType[],
 ): BackfillCandidate[] {
-  const scopeWhere: Record<EnrichBackfillScope, SQL | undefined> = {
-    missing: inArray(articles.enrichStatus, ['none', 'failed']),
-    legacy: and(eq(articles.enrichStatus, 'done'), isNull(articles.enrichedAt)),
-    all: undefined,
-  };
   const modelOf = enrichModelResolver();
   return db
     .select({
@@ -633,18 +638,35 @@ export function selectBackfillArticles(
     })
     .from(articles)
     .innerJoin(sources, eq(sources.id, articles.sourceId))
-    .where(
-      and(
-        scopeWhere[scope],
-        notInArray(articles.enrichStatus, ['queued', 'running', 'batched']),
-        ne(articles.status, 'pending_review'),
-        sourceTypes ? inArray(sources.type, sourceTypes) : undefined,
-      ),
-    )
+    .where(backfillCandidateWhere(scope, sourceTypes))
     .orderBy(asc(articles.id))
     .all()
     .filter((row) => row.contentChars > 0)
     .map((row) => ({ id: row.id, model: modelOf(row.sourceType), contentChars: row.contentChars }));
+}
+
+/**
+ * The backfill selection, on `articles` joined with `sources`. Also re-checked as each later
+ * batch is built (`submitBatch`'s `where`), since the earlier creates take minutes.
+ * @param scope - `missing`, `legacy` or `all`
+ * @param sourceTypes - Optional source type filter
+ * @returns The `WHERE` predicate
+ */
+export function backfillCandidateWhere(
+  scope: EnrichBackfillScope,
+  sourceTypes?: SourceType[],
+): SQL {
+  const scopeWhere = {
+    missing: inArray(articles.enrichStatus, ['none', 'failed']),
+    legacy: and(eq(articles.enrichStatus, 'done'), isNull(articles.enrichedAt)),
+    all: undefined,
+  }[scope];
+  return and(
+    scopeWhere,
+    notInArray(articles.enrichStatus, ['queued', 'running', 'batched']),
+    ne(articles.status, 'pending_review'),
+    sourceTypes ? inArray(sources.type, sourceTypes) : undefined,
+  )!;
 }
 
 /**

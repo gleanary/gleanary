@@ -3,6 +3,7 @@ import { withRoute } from '@/lib/api-error-handler';
 import { logger } from '@/lib/logger';
 import { enrichBackfillSchema, readOptionalJsonBody } from '@/lib/validators';
 import {
+  backfillCandidateWhere,
   estimateBackfillCost,
   selectBackfillArticles,
   submitBatches,
@@ -29,7 +30,8 @@ export const POST = withRoute('POST /api/ai/enrich/backfill', async (req: NextRe
   if (!dryRun) {
     const { batches } = await submitBatches(
       candidates.map((candidate) => candidate.id),
-      { manual: true },
+      // Re-checked per batch: a live run may take an article while earlier batches are created.
+      { manual: true, where: backfillCandidateWhere(scope, sourceTypes) },
     );
     submittedBatches = batches;
     logger.info(

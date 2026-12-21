@@ -101,6 +101,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Backfill no longer double-bills articles taken mid-run** (article enrichment, PR #179 review): a backfill over more than 500 articles re-checks each later batch's articles when it builds that batch, so an article enriched live, picked up by the scheduler's own batch, or no longer in scope while the earlier batches were being created is not sent again. The "Enrich existing articles…" dialog also opens on a fresh selection after Close (it kept the previous result before).
 - **No SDK retry on batch creation** (article enrichment, session 5 review): the Message Batches create call runs with no retry and its own 120 s timeout; a retry after a timeout the API had accepted created and paid for a second batch that nothing recorded.
 - **Stuck enrichment batches ask Anthropic first** (article enrichment, session 5 review): a batch still `in_progress` locally 48 hours after submit is now retrieved before it is failed, so results that are ready at Anthropic (kept 29 days) are applied instead of thrown away when polling did not run; it is failed only when Anthropic still reports it processing or cannot return it.
 - **Generate on a summarized article** (article enrichment, session 6 review): the panel's Generate and Retry force the run when the article is already `done` (a summary whose tags were all dropped); the route answered `cached` and nothing changed before.

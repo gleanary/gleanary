@@ -167,10 +167,11 @@ describe('enrichment batch path', () => {
       const running = seed({ enrichStatus: 'running', contentMarkdown: '', contentText: '' }).id;
       const full = seed().id;
 
+      // The running article is not even read; only the done one counts as skipped.
       expect(await submitBatch([done, running, full])).toEqual({
         batchId: 1,
         submitted: 1,
-        skipped: 2,
+        skipped: 1,
       });
 
       expect(row(done)).toMatchObject({

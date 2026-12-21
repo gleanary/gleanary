@@ -1,13 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { setupHandlers } from '../mocks/server';
-import { mockBatchApi } from '../mocks/anthropic-batches';
+import { http } from 'msw';
+import { eq } from 'drizzle-orm';
+import { server, setupHandlers } from '../mocks/server';
+import { BATCHES_URL, mockBatchApi } from '../mocks/anthropic-batches';
 
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
 
 import { getTestArticle, insertTestArticle, insertTestSource } from './setup';
-import { aiBatches } from '@/db/schema';
+import { aiBatches, articles } from '@/db/schema';
 import { resetClient } from '@/lib/ai';
 import { clearSettingsCache, setSetting } from '@/lib/settings';
 import { DEFAULT_ENRICH_MODEL } from '@/lib/models';
@@ -163,6 +165,37 @@ describe('POST /api/ai/enrich/backfill', () => {
     expect(res.submittedBatches).toBe(2);
     expect(api.state.created.map((r) => r.length)).toEqual([BATCH_MAX_REQUESTS, 3]);
     expect(dbMock.mock.db!.select().from(aiBatches).all()).toHaveLength(2);
+  });
+
+  it('a later batch leaves out articles a live run or another batch took while an earlier batch was being created', async () => {
+    // With the three beforeEach candidates, the first batch is full; ids ascending, the
+    // four below make the second one.
+    for (let i = 0; i < BATCH_MAX_REQUESTS - 3; i += 1) seed();
+    const enrichedLive = seed().id;
+    const running = seed().id;
+    const takenByTick = seed().id;
+    const stillWaiting = seed().id;
+    server.use(
+      http.post(BATCHES_URL, () => {
+        if (api.state.created.length === 0) {
+          // The sweep, the reader or the scheduler's own submit acts during the first create.
+          const patch = (id: number, values: Partial<typeof articles.$inferInsert>) =>
+            dbMock.mock.db!.update(articles).set(values).where(eq(articles.id, id)).run();
+          patch(enrichedLive, { enrichStatus: 'done', aiSummary: '**live**' });
+          patch(running, { enrichStatus: 'running' });
+          patch(takenByTick, { enrichStatus: 'batched', enrichBatchId: 9 });
+        }
+        // Nothing returned: the shared mock create handler answers.
+      }),
+    );
+
+    await call({ scope: 'missing', dryRun: false });
+
+    expect(api.state.created).toHaveLength(2);
+    const second = api.state.created[1]!.map((r) => Number(r.custom_id.replace('article-', '')));
+    expect(second).toEqual([stillWaiting]);
+    expect(row(enrichedLive)).toMatchObject({ enrichStatus: 'done', aiSummary: '**live**' });
+    expect(row(takenByTick)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 9 });
   });
 
   it('uses the configured model of each source type for the estimate', async () => {
