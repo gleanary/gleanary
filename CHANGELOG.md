@@ -101,6 +101,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **A batch no longer overwrites a summary finished live during its submit** (article enrichment, PR #179 review): after the awaited batch create, the scheduler and the backfill stamp an article `batched` only if it still matches their selection, so an article the reader, Generate or the sweep enriched while the create was in flight keeps its live summary instead of being overwritten by the batch result.
 - **Backfill no longer double-bills articles taken mid-run** (article enrichment, PR #179 review): a backfill over more than 500 articles re-checks each later batch's articles when it builds that batch, so an article enriched live, picked up by the scheduler's own batch, or no longer in scope while the earlier batches were being created is not sent again.
 - **Backfill dialog resets after Close** (article enrichment, PR #179 review): the "Enrich existing articles…" dialog opens on a fresh selection after its Close button (it kept the previous result before).
 - **No SDK retry on batch creation** (article enrichment, session 5 review): the Message Batches create call runs with no retry and its own 120 s timeout; a retry after a timeout the API had accepted created and paid for a second batch that nothing recorded.

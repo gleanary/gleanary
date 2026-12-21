@@ -125,7 +125,9 @@ export interface SubmitBatchOptions {
  * create failure leaves every article as it was. An article with no content is marked
  * `failed` with the attempt cap and left out. The rows are re-read when the batch is built:
  * an article a live run or another batch has taken since `ids` was selected, or that no
- * longer matches `options.where`, is not sent.
+ * longer matches `options.where`, is not sent. The same check runs again when the articles
+ * are stamped after the awaited create, so an article a live run took or finished meanwhile
+ * keeps its live result.
  * @param ids - At most `BATCH_MAX_REQUESTS` article ids
  * @param options - See `SubmitBatchOptions`
  * @returns The batch row id and the request counts
@@ -212,7 +214,7 @@ export async function submitBatch(
     );
   }
 
-  const batchId = db.transaction((tx) => {
+  const created = db.transaction((tx) => {
     const { id } = tx
       .insert(aiBatches)
       .values({
@@ -228,8 +230,9 @@ export async function submitBatch(
       [truncated, true],
     ] as const) {
       if (list.length === 0) continue;
-      // The create call was awaited: an article the sweep or the reader took in the
-      // meantime is left to that live run, and its batch result will count as stale.
+      // The create call was awaited: an article a live run took or finished in the
+      // meantime, or that no longer matches `options.where`, is left alone, and its batch
+      // result will count as stale.
       stamped += tx
         .update(articles)
         .set({
@@ -238,28 +241,28 @@ export async function submitBatch(
           enrichTruncated,
           ...(options.manual && { enrichAttempts: 0 }),
         })
-        .where(and(inArray(articles.id, list), SUBMITTABLE_SQL))
+        .where(and(inArray(articles.id, list), SUBMITTABLE_SQL, options.where))
         .run().changes;
     }
     return { id, moved: requests.length - stamped };
   });
-  if (batchId.moved > 0) {
+  if (created.moved > 0) {
     logger.info(
-      { event: 'enrich_batch_moved', batchId: batchId.id, count: batchId.moved },
+      { event: 'enrich_batch_moved', batchId: created.id, count: created.moved },
       'Articles taken by a live run while the batch was being created',
     );
   }
   logger.info(
     {
       event: 'enrich_batch_submitted',
-      batchId: batchId.id,
+      batchId: created.id,
       anthropicBatchId: batch.id,
       count: requests.length,
       skipped: empty.length,
     },
     'Enrichment batch submitted',
   );
-  return { batchId: batchId.id, submitted: requests.length, skipped: empty.length };
+  return { batchId: created.id, submitted: requests.length, skipped: empty.length };
 }
 
 /** Outcome of `submitBatches`. */
@@ -325,7 +328,7 @@ export async function submitDueBatch(): Promise<number> {
     .limit(BATCH_MAX_REQUESTS)
     .all()
     .map((row) => row.id);
-  return (await submitBatch(ids)).submitted;
+  return (await submitBatch(ids, { where })).submitted;
 }
 
 /** Marks a batch `failed` and releases its waiting articles (`RELEASED_STATUS_SQL`, attempts unchanged). */
@@ -646,8 +649,8 @@ export function selectBackfillArticles(
 }
 
 /**
- * The backfill selection, on `articles` joined with `sources`. Also re-checked as each later
- * batch is built (`submitBatch`'s `where`), since the earlier creates take minutes.
+ * The backfill selection, on `articles` (no join needed). Also re-checked as each later
+ * batch is built and stamped (`submitBatch`'s `where`), since the earlier creates take minutes.
  * @param scope - `missing`, `legacy` or `all`
  * @param sourceTypes - Optional source type filter
  * @returns The `WHERE` predicate
@@ -665,7 +668,12 @@ export function backfillCandidateWhere(
     scopeWhere,
     notInArray(articles.enrichStatus, ['queued', 'running', 'batched']),
     ne(articles.status, 'pending_review'),
-    sourceTypes ? inArray(sources.type, sourceTypes) : undefined,
+    sourceTypes
+      ? inArray(
+          articles.sourceId,
+          db.select({ id: sources.id }).from(sources).where(inArray(sources.type, sourceTypes)),
+        )
+      : undefined,
   )!;
 }
 

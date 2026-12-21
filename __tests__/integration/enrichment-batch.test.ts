@@ -25,8 +25,10 @@ import { DEFAULT_ENRICH_MODEL, ENRICH_MODEL_IDS } from '@/lib/models';
 import { ENRICH_MAX_ATTEMPTS, ENRICH_PROMPT, ENRICH_TOOL_NAME } from '@/lib/enrichment-core';
 import {
   BATCH_MAX_REQUESTS,
+  backfillCandidateWhere,
   pollBatches,
   submitBatch,
+  submitBatches,
   submitDueBatch,
 } from '@/lib/enrichment-batch';
 
@@ -60,6 +62,32 @@ function rssSourceId() {
 function setBatchPolicy(type: 'web_save' | 'rss_feed' = 'web_save') {
   setSetting(`enrich_mode_${type}`, 'batch', { encrypted: false });
   clearSettingsCache();
+}
+
+/** Answers the batch create after a live run has finished `id` with `aiSummary`. */
+function finishLiveDuringCreate(id: number, aiSummary: string) {
+  server.use(
+    http.post(BATCHES_URL, async ({ request }) => {
+      dbMock.mock
+        .db!.update(articles)
+        .set({ enrichStatus: 'done', aiSummary })
+        .where(eq(articles.id, id))
+        .run();
+      const body = (await request.json()) as { requests: unknown[] };
+      return HttpResponse.json(
+        batchObject({
+          id: 'msgbatch_test_1',
+          request_counts: {
+            processing: body.requests.length,
+            succeeded: 0,
+            errored: 0,
+            canceled: 0,
+            expired: 0,
+          },
+        }),
+      );
+    }),
+  );
 }
 
 describe('enrichment batch path', () => {
@@ -272,6 +300,27 @@ describe('enrichment batch path', () => {
       );
     });
 
+    it('a backfill does not stamp an article a live run finished while the create call was in flight', async () => {
+      const finished = seed().id;
+      const kept = [seed().id, seed().id];
+      finishLiveDuringCreate(finished, 'Live summary');
+
+      const result = await submitBatches([finished, ...kept], {
+        manual: true,
+        // The source type filter is deliberate: the predicate must hold without a join.
+        where: backfillCandidateWhere('missing', ['web_save']),
+      });
+
+      expect(result).toEqual({ batches: 1, submitted: 3, skipped: 0 });
+      expect(row(finished)).toMatchObject({
+        enrichStatus: 'done',
+        enrichBatchId: null,
+        aiSummary: 'Live summary',
+      });
+      for (const id of kept)
+        expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
     it('throws 503 without an API key and writes nothing', async () => {
       vi.stubEnv('ANTHROPIC_API_KEY', '');
       const id = seed().id;
@@ -302,6 +351,27 @@ describe('enrichment batch path', () => {
       );
       for (const id of ids)
         expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
+    it('does not stamp a candidate a live run finished while the create call was in flight', async () => {
+      const info = vi.spyOn(logger, 'info');
+      const finished = seed().id;
+      const kept = [seed().id, seed().id];
+      finishLiveDuringCreate(finished, 'Live summary');
+
+      expect(await submitDueBatch()).toBe(3);
+
+      expect(row(finished)).toMatchObject({
+        enrichStatus: 'done',
+        enrichBatchId: null,
+        aiSummary: 'Live summary',
+      });
+      for (const id of kept)
+        expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_moved', batchId: 1, count: 1 }),
+        expect.any(String),
+      );
     });
 
     it('submits when the oldest candidate is older than enrich_batch_max_age_days', async () => {
