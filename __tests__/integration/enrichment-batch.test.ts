@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { server, setupHandlers } from '../mocks/server';
 import {
   BATCHES_URL,
@@ -70,7 +70,7 @@ function finishLiveDuringCreate(id: number, aiSummary: string) {
     http.post(BATCHES_URL, async ({ request }) => {
       dbMock.mock
         .db!.update(articles)
-        .set({ enrichStatus: 'done', aiSummary })
+        .set({ enrichStatus: 'done', aiSummary, enrichedAt: sql`(datetime('now'))` })
         .where(eq(articles.id, id))
         .run();
       const body = (await request.json()) as { requests: unknown[] };
@@ -319,6 +319,45 @@ describe('enrichment batch path', () => {
       });
       for (const id of kept)
         expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+    });
+
+    it('a backfill over all articles does not stamp a done article a live run re-finished while the create call was in flight', async () => {
+      const info = vi.spyOn(logger, 'info');
+      const done = { enrichStatus: 'done' as const, aiSummary: 'Old summary' };
+      const refinished = seed({ ...done, enrichedAt: OLD_UPDATED_AT }).id;
+      const untouched = seed({ ...done, enrichedAt: OLD_UPDATED_AT }).id;
+      const fresh = seed().id;
+      finishLiveDuringCreate(refinished, 'Live summary');
+
+      const result = await submitBatches([refinished, untouched, fresh], {
+        manual: true,
+        where: backfillCandidateWhere('all'),
+      });
+
+      expect(result).toEqual({ batches: 1, submitted: 3, skipped: 0 });
+      expect(row(refinished)).toMatchObject({
+        enrichStatus: 'done',
+        enrichBatchId: null,
+        aiSummary: 'Live summary',
+      });
+      for (const id of [untouched, fresh])
+        expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_moved', batchId: 1, count: 1 }),
+        expect.any(String),
+      );
+    });
+
+    it('a backfill over legacy articles stamps a done article left untouched during the create call', async () => {
+      const legacy = seed({ enrichStatus: 'done', aiSummary: 'Old summary' }).id;
+
+      const result = await submitBatches([legacy], {
+        manual: true,
+        where: backfillCandidateWhere('legacy'),
+      });
+
+      expect(result).toEqual({ batches: 1, submitted: 1, skipped: 0 });
+      expect(row(legacy)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
     });
 
     it('throws 503 without an API key and writes nothing', async () => {

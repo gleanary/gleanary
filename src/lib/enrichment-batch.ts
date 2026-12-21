@@ -126,8 +126,9 @@ export interface SubmitBatchOptions {
  * `failed` with the attempt cap and left out. The rows are re-read when the batch is built:
  * an article a live run or another batch has taken since `ids` was selected, or that no
  * longer matches `options.where`, is not sent. The same check runs again when the articles
- * are stamped after the awaited create, so an article a live run took or finished meanwhile
- * keeps its live result.
+ * are stamped after the awaited create, together with an `enrichedAt` check against the time
+ * the rows were read, so an article a live run took or finished meanwhile keeps its live
+ * result in any backfill scope, including a `done` article under `all`.
  * @param ids - At most `BATCH_MAX_REQUESTS` article ids
  * @param options - See `SubmitBatchOptions`
  * @returns The batch row id and the request counts
@@ -143,6 +144,8 @@ export async function submitBatch(
   if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0 };
   const client = getAnthropicClient();
 
+  // Read cutoff for the stamp: an article enriched after this was finished by a live run.
+  const readAt = db.get<{ now: string }>(sql`select datetime('now') as now`).now;
   const rows = db
     .select({
       id: articles.id,
@@ -232,7 +235,9 @@ export async function submitBatch(
       if (list.length === 0) continue;
       // The create call was awaited: an article a live run took or finished in the
       // meantime, or that no longer matches `options.where`, is left alone, and its batch
-      // result will count as stale.
+      // result will count as stale. An article enriched after the rows were read (a live
+      // run finished it during the create, even a `done` one a backfill over `all` keeps
+      // in scope) keeps that result; a same-second tie counts as moved, the safe side.
       stamped += tx
         .update(articles)
         .set({
@@ -241,7 +246,14 @@ export async function submitBatch(
           enrichTruncated,
           ...(options.manual && { enrichAttempts: 0 }),
         })
-        .where(and(inArray(articles.id, list), SUBMITTABLE_SQL, options.where))
+        .where(
+          and(
+            inArray(articles.id, list),
+            SUBMITTABLE_SQL,
+            options.where,
+            or(isNull(articles.enrichedAt), lt(articles.enrichedAt, readAt)),
+          ),
+        )
         .run().changes;
     }
     return { id, moved: requests.length - stamped };
