@@ -255,9 +255,14 @@ function prepareRun(
 
   const content = selectEnrichContent(article);
   if (!content) {
-    // Never retried by the sweep; an article with a result keeps it (step 9 rule).
-    if (!wasDone)
-      writeEnrichStatus(id, { enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS });
+    // Never retried by the sweep: `failed` at the cap, or `done` when a summary is kept (step
+    // 9 rule), so a queued run is not released to `none` and picked up again every tick.
+    writeEnrichStatus(
+      id,
+      wasDone
+        ? { enrichStatus: 'done' }
+        : { enrichStatus: 'failed', enrichAttempts: ENRICH_MAX_ATTEMPTS },
+    );
     logger.info({ event: 'enrich_no_content', articleId: id }, 'Article has no content to enrich');
     throw new ValidationError('Article has no content to analyze');
   }
@@ -326,8 +331,8 @@ export function enrichmentColumns(
  * Releases a `queued` article whose run could not start: steps 2–5 throw before any status
  * write (deleted article, pending review, no API key), which would leave the row `queued`
  * for good, since the sweep reads only `none` and `failed`. Back to `none`, attempts
- * untouched; a row that is no longer `queued` (deleted, or `failed` by step 6's no-content
- * write) is left alone.
+ * untouched; a row that is no longer `queued` (deleted, or finalized by step 6's no-content
+ * write: `failed`, or `done` when a summary is kept) is left alone.
  */
 function releaseQueued(id: number, error: unknown): void {
   let reset = false;
@@ -587,9 +592,10 @@ export function enqueueForEnrichment(ids: number[]): void {
 
 /**
  * The ingestion hook: called once per ingestion run, after the inserts, at every ingestion
- * site (§2.5). Resolves each article's policy by source type: `auto` articles are queued,
- * unless the run holds more of them than `enrich_bulk_threshold` (A1), in which case they
- * are stored as `batched` with a NULL batch id for the batch path to submit. `lazy` and
+ * site (§2.5). Only articles at `none` or `failed` are considered. Resolves each article's policy
+ * by source type: `auto` articles are queued, unless the run holds more of them than
+ * `enrich_bulk_threshold` (A1), in which case they are stored as `batched` with a NULL batch
+ * id for the batch path to submit. `lazy` and
  * `batch` articles stay `none`. No API key or `ENRICH_BACKGROUND_DISABLED` makes it a silent
  * no-op. It never throws into the ingestion path.
  * @param ids - The ids inserted by the run (an empty list is fine)
@@ -610,6 +616,10 @@ export function onArticlesIngested(ids: number[]): void {
           and(
             inArray(articles.id, ids.slice(i, i + ID_CHUNK_SIZE)),
             inArray(sources.type, autoTypes),
+            // A poll awaits between inserts, so the sweep, the reader or Generate may have
+            // taken an article already: queueing or batching it again would pay twice. A
+            // `failed` row has no result to lose (a PDF swept mid-OCR, before its content).
+            inArray(articles.enrichStatus, ['none', 'failed']),
           ),
         )
         .all();

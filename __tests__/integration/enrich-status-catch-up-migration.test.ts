@@ -52,6 +52,7 @@ describe(`migration ${MIGRATION}`, () => {
 
     const summarizedNone = article({ ai_summary: 'Old generated summary', enrich_status: 'none' });
     const blankNone = article({ ai_summary: '   ', enrich_status: 'none' });
+    const whitespaceNone = article({ ai_summary: '\t\n \r', enrich_status: 'none' });
     const nullNone = article({ ai_summary: null, enrich_status: 'none' });
     const summarizedFailed = article({ ai_summary: 'Kept', enrich_status: 'failed' });
     const summarizedBatched = article({ ai_summary: 'Kept', enrich_status: 'batched' });
@@ -70,6 +71,7 @@ describe(`migration ${MIGRATION}`, () => {
       ).enrich_status;
     expect(statusOf(summarizedNone)).toBe('done');
     expect(statusOf(blankNone)).toBe('none');
+    expect(statusOf(whitespaceNone)).toBe('none');
     expect(statusOf(nullNone)).toBe('none');
     expect(statusOf(summarizedFailed)).toBe('failed');
     expect(statusOf(summarizedBatched)).toBe('batched');

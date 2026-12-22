@@ -201,6 +201,22 @@ describe('enrichArticle', () => {
     expect(row(article.id)).toMatchObject({ enrichStatus: 'done', enrichAttempts: 0 });
   });
 
+  it('marks a queued article that has a summary but no content done, so the sweep does not pick it up again', async () => {
+    const article = seed({
+      contentMarkdown: '',
+      contentText: '',
+      enrichStatus: 'queued',
+      aiSummary: '**Kept**',
+    });
+    await expect(enrichArticle(article.id)).rejects.toBeInstanceOf(ValidationError);
+    expect(row(article.id)).toMatchObject({
+      enrichStatus: 'done',
+      enrichAttempts: 0,
+      aiSummary: '**Kept**',
+    });
+    expect(claudeCalls).toBe(0);
+  });
+
   it('treats a summary of only tabs, newlines and spaces as no summary: no content marks it failed', async () => {
     const newline = seed({ contentMarkdown: '', contentText: '', aiSummary: '\n' });
     const mixed = seed({

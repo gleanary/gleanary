@@ -187,6 +187,40 @@ describe('live enrichment queue', () => {
       expect(claudeCalls).toBe(3);
     });
 
+    it('leaves an article another path enriched during the run alone: no second call', async () => {
+      const summary = '**Enriched mid-run**';
+      const doneId = seed({ enrichStatus: 'done', aiSummary: summary }).id;
+      const freshId = seed().id;
+      onArticlesIngested([doneId, freshId]);
+      await drainEnrichQueue();
+      expect(row(doneId)).toMatchObject({ enrichStatus: 'done', aiSummary: summary });
+      expect(row(freshId).enrichStatus).toBe('done');
+      expect(claudeCalls).toBe(1);
+    });
+
+    it('still enqueues an article the sweep failed during the run (a PDF swept mid-OCR, before its content was written)', async () => {
+      const id = seed({ enrichStatus: 'failed', enrichAttempts: 3 }).id;
+      onArticlesIngested([id]);
+      await drainEnrichQueue();
+      expect(row(id).enrichStatus).toBe('done');
+      expect(claudeCalls).toBe(1);
+    });
+
+    it('A1 batches only the articles not taken by another path, and counts only them against the threshold', async () => {
+      setSetting('enrich_bulk_threshold', '2', { encrypted: false });
+      clearSettingsCache();
+      const freshIds = seedMany(3);
+      const doneId = seed({ enrichStatus: 'done', aiSummary: '**Kept**' }).id;
+      const queuedId = seed({ enrichStatus: 'queued' }).id;
+      const runningId = seed({ enrichStatus: 'running' }).id;
+      onArticlesIngested([...freshIds, doneId, queuedId, runningId]);
+      expect(statuses(freshIds)).toEqual(Array(3).fill('batched'));
+      expect(row(doneId)).toMatchObject({ enrichStatus: 'done', enrichBatchId: null });
+      expect(row(queuedId).enrichStatus).toBe('queued');
+      expect(row(runningId).enrichStatus).toBe('running');
+      expect(claudeCalls).toBe(0);
+    });
+
     it('ignores an empty list and unknown ids', async () => {
       onArticlesIngested([]);
       onArticlesIngested([99_999]);
