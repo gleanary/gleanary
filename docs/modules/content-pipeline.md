@@ -409,8 +409,7 @@ const truncated = truncateContent(content);
 
 Affected functions:
 
-- `POST /api/ai/summarize` — article summarization
-- `POST /api/ai/tag` — auto-tagging
+- `POST /api/articles/[id]/enrich` — article enrichment (summary, tags, concept index; it has its own budget, docs/modules/article-enrichment.md §2.4, and does not use `truncateContent`)
 - `POST /api/ai/explain` — highlight explanation
 - `POST /api/ai/index` — concept index generation
 - Chat retrieval context assembly (`src/lib/chat-retrieval.ts` or equivalent)

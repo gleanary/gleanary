@@ -16,6 +16,7 @@ import {
 } from '@/lib/models';
 import {
   ENRICH_MODES,
+  SOURCE_TYPES,
   hasEnrichPolicy,
   type EnrichMode,
   type EnrichPolicySourceType,
@@ -36,6 +37,30 @@ export const ENRICH_MAX_TOKENS = 4096;
 
 /** Failed attempts after which automatic retries stop (the sweep; set outright for no content). */
 export const ENRICH_MAX_ATTEMPTS = 3;
+
+/**
+ * Whether an article has a summary: a non-blank `ai_summary`, a result to keep. Mirrors
+ * `hasSummarySql()` in `enrichment.ts`; the two must change together.
+ * @param text - The article's `ai_summary`
+ * @returns True when `text` has a non-whitespace character
+ */
+export function hasSummary(text: string | null | undefined): boolean {
+  return !!text?.trim();
+}
+
+/**
+ * The background paths (the auto sweep, the scheduler's batch submit) only look this far
+ * back, so a newly added key or a source switched to a background mode doesn't enrich the
+ * whole history. The backfill reaches older articles.
+ */
+export const ENRICH_WINDOW_DAYS = 14;
+
+/**
+ * Largest `enrich_batch_max_age_days`: the age trigger needs a candidate older than it, and a
+ * never-attempted candidate leaves the window at `ENRICH_WINDOW_DAYS`. The 3-day margin lets
+ * the submit ride out an outage (failed creates, a bad key) before the articles age out.
+ */
+export const ENRICH_BATCH_MAX_AGE_DAYS_LIMIT = ENRICH_WINDOW_DAYS - 3;
 
 /** Fraction of the model's context window the input may use (§2.4). */
 const CONTEXT_FRACTION = 0.5;
@@ -170,6 +195,15 @@ export const ENRICH_TOOL: EnrichToolDefinition = {
   },
 };
 
+/**
+ * Output tokens one enrichment call is expected to use, for cost estimates: the fixture
+ * response used about 400; a long summary with a bilingual index can pass 2,000 (§2.3).
+ */
+export const ENRICH_OUTPUT_TOKENS_ESTIMATE = { min: 300, max: 2000 } as const;
+
+/** Characters the system prompt and the tool definition add to every request's input. */
+const FIXED_INPUT_CHARS = ENRICH_PROMPT.length + JSON.stringify(ENRICH_TOOL).length;
+
 // --- Content selection, budget and truncation (§2.4) ---
 
 /**
@@ -198,6 +232,23 @@ export function selectEnrichContent(article: {
  */
 export function computeEnrichBudgetChars(contextWindow: number, maxInputTokens: number): number {
   return Math.min(Math.floor(contextWindow * CONTEXT_FRACTION), maxInputTokens) * CHARS_PER_TOKEN;
+}
+
+/**
+ * Rough input tokens of one enrichment request, for cost estimates: the content fitted to
+ * the model budget plus the fixed prompt and tool overhead.
+ * @param contentChars - Length of the article content
+ * @param model - Model API id (its context window sets the budget)
+ * @param maxInputTokens - The `enrich_max_input_tokens` setting
+ * @returns Estimated tokens
+ */
+export function estimateEnrichInputTokens(
+  contentChars: number,
+  model: string,
+  maxInputTokens: number,
+): number {
+  const budget = computeEnrichBudgetChars(getContextWindow(model), maxInputTokens);
+  return Math.ceil((Math.min(contentChars, budget) + FIXED_INPUT_CHARS) / CHARS_PER_TOKEN);
 }
 
 /** Result of fitting content into the input budget. */
@@ -293,7 +344,7 @@ export function buildEnrichUserMessage(input: EnrichMessageInput): string {
 }
 
 /**
- * The request params shared by the live call and (from Session 5) the batch path, so the two
+ * The request params shared by the live call and the batch path, so the two
  * can't drift: system prompt, forced tool choice, disabled thinking and the output ceiling.
  * Thinking is always disabled: Sonnet 5 thinks adaptively when the field is omitted, and
  * thinking tokens count against `max_tokens`.
@@ -574,6 +625,20 @@ export function resolveEnrichMode(
   if (!hasEnrichPolicy(sourceType)) return 'auto';
   const stored = get(`enrich_mode_${sourceType}`);
   return ENRICH_MODE_SET.has(stored) ? (stored as EnrichMode) : ENRICH_MODE_DEFAULTS[sourceType];
+}
+
+/**
+ * The source types whose policy resolves to `mode`: what the ingestion hook, the auto sweep
+ * and the status route filter articles by.
+ * @param get - Setting lookup (`getConfig` in production, a plain lookup in tests)
+ * @param mode - The mode to select
+ * @returns The matching source types (possibly empty)
+ */
+export function sourceTypesWithMode(
+  get: (key: SettingKey) => string,
+  mode: EnrichMode,
+): SourceType[] {
+  return SOURCE_TYPES.filter((type) => resolveEnrichMode(get, type) === mode);
 }
 
 /** A level of the model chain that was rejected (unknown, retired or non-eligible id). */

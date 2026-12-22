@@ -18,6 +18,12 @@ vi.mock('dns/promises', () => ({
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
 
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
 // Import after mocking
 import { pollFeed, pollAllFeeds } from '@/lib/feed-poller';
 import { db } from '@/db';
@@ -122,6 +128,67 @@ function createRssSource(overrides: Partial<Source> = {}): Source {
 describe('feed-poller', () => {
   beforeEach(() => {
     dbMock.setup();
+    mockOnArticlesIngested.mockClear();
+  });
+
+  describe('enrichment hook', () => {
+    it('hands the new ids to the hook once per pollFeed call', async () => {
+      const source = createRssSource();
+      await pollFeed(source);
+
+      const ids = db
+        .select({ id: articles.id })
+        .from(articles)
+        .all()
+        .map((r) => r.id);
+      expect(ids).toHaveLength(2);
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith(ids);
+    });
+
+    it('still reports the ids inserted before an item fails', async () => {
+      server.use(
+        http.get('https://r.jina.ai/*', ({ request }) => {
+          if (request.url.includes('second-post')) {
+            return new HttpResponse('Not Found', { status: 404 });
+          }
+          return HttpResponse.json({
+            data: { title: 'T', description: 'D', url: request.url, content: '# T\n\nBody.' },
+          });
+        }),
+      );
+      await pollFeed(createRssSource());
+
+      const ids = db
+        .select({ id: articles.id })
+        .from(articles)
+        .all()
+        .map((r) => r.id);
+      expect(ids).toHaveLength(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith(ids);
+    });
+
+    it('is called with no ids on the early exits (unreachable feed, 304, not a feed)', async () => {
+      await pollFeed(createRssSource({ feedUrl: 'https://unreachable.com/feed.xml' }));
+      server.use(
+        http.get('https://testblog.com/feed.xml', () => new HttpResponse(null, { status: 304 })),
+      );
+      await pollFeed(createRssSource({ etag: '"current-etag"' }));
+      await pollFeed(createRssSource({ type: 'manual', feedUrl: null }));
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(3);
+      for (const call of mockOnArticlesIngested.mock.calls) expect(call[0]).toEqual([]);
+    });
+
+    it('is called once per feed by pollAllFeeds', async () => {
+      createRssSource({ name: 'A', feedUrl: 'https://testblog.com/feed.xml' });
+      createRssSource({ name: 'B', feedUrl: 'https://atomblog.com/feed.xml' });
+      await pollAllFeeds();
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(2);
+      expect(mockOnArticlesIngested.mock.calls.map((call) => (call[0] as number[]).length)).toEqual(
+        [2, 1],
+      );
+    });
   });
 
   describe('pollFeed', () => {

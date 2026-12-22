@@ -259,6 +259,33 @@ export interface EnrichResult {
 /** Response of `POST /api/articles/[id]/enrich`. */
 export type EnrichArticleResponse = EnrichResult;
 
+export const ENRICH_BACKFILL_SCOPES = ['missing', 'legacy', 'all'] as const;
+/** `missing`: none or failed; `legacy`: done with no `enriched_at`; `all`: everything with content. */
+export type EnrichBackfillScope = (typeof ENRICH_BACKFILL_SCOPES)[number];
+
+/** Response of POST /api/ai/enrich/backfill (docs/modules/article-enrichment.md §5). */
+export interface EnrichBackfillResponse {
+  articleCount: number;
+  /** Batch-discounted estimate from `estimateCost`. */
+  estimatedCostUsd: { min: number; max: number };
+  /** 0 on a dry run. */
+  submittedBatches: number;
+}
+
+/** Response of `GET /api/ai/enrich/status` (§5). Every count is a DB count by `enrich_status`. */
+export interface EnrichStatusResponse {
+  queue: {
+    queued: number;
+    running: number;
+  };
+  /** `none` articles whose source resolves to `batch`, plus A1 overflow (`batched`, NULL batch id). */
+  waitingForBatch: number;
+  /** The 10 most recent batches, newest first. */
+  batches: Array<Pick<AiBatch, 'id' | 'status' | 'requestCount' | 'submittedAt' | 'endedAt'>>;
+  /** `failed` articles that reached the attempt cap: the sweep no longer retries them. */
+  failed: number;
+}
+
 export const EXTRACTION_TIERS = ['pdfjs', 'jina', 'mistral', 'failed'] as const;
 export type ExtractionTier = (typeof EXTRACTION_TIERS)[number];
 export type ArticleStatus = 'inbox' | 'reading' | 'archived' | 'pending_review';
@@ -338,28 +365,18 @@ export interface PdfPanelAnchor {
 /** Reading position captured before a panel width change (HTML block or PDF page). */
 export type PanelAnchor = HtmlPanelAnchor | PdfPanelAnchor;
 
-/** Response of `POST /api/ai/summarize`. */
-export interface SummarizeResponse {
-  summary: string;
-  /** True when the stored summary was returned without calling the model. */
-  cached: boolean;
-}
-
-/** Response of `POST /api/ai/tag`: article tag names, a vocabulary separate from highlight tags. */
-export interface AutoTagResponse {
-  tags: string[];
-}
-
-/** Article field filled by the context panel's Generate action. */
-export type GenerateKind = 'summary' | 'tags';
-
-/** A Generate request that is running or failed (a settled success leaves no entry). */
-export type GenerateRequest = { status: 'pending' } | { status: 'error'; message: string };
+/**
+ * The reader's one enrichment request (`POST /api/articles/[id]/enrich`), owned by
+ * `ArticleProvider`: running or failed; a settled success leaves no entry.
+ */
+export type EnrichRequest = { status: 'pending' } | { status: 'error'; message: string };
 
 /** One section of a context panel tab, rendered under a small uppercase label. */
 export interface ContextPanelSection {
   id: string;
   label: string;
+  /** Rendered at the right of the section label (e.g. the Summary section's Regenerate). */
+  action?: ReactNode;
   content: ReactNode;
 }
 

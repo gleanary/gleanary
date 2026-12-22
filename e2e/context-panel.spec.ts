@@ -374,43 +374,178 @@ test.describe('Context panel (desktop side sheet)', () => {
     await expect(panel(page).getByRole('heading', { name: 'Tags' })).toBeVisible();
   });
 
-  test('Generate fills an empty summary without a reload', async ({ page }) => {
-    const id = await createArticle(page, 'E2E Context Panel Generate');
-    // Every AI route is stubbed at the network layer, so nothing in this test can reach
-    // Anthropic (CI's server runs with a dummy key, see playwright.config.ts)
-    await page.route('**/api/ai/**', async (route) => {
-      if (new URL(route.request().url()).pathname !== '/api/ai/summarize') {
-        await route.fulfill({ status: 503, json: { error: 'AI is stubbed in this E2E test' } });
+  /** The enrich route's 200 body for `id` (docs/modules/article-enrichment.md §5). */
+  function enrichedBody(
+    id: number,
+    aiSummary: string,
+    aiTags: string[],
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      article: {
+        id,
+        aiSummary,
+        aiTags,
+        enrichStatus: 'done',
+        enrichedAt: '2026-12-20 10:00:00',
+        enrichTruncated: false,
+        ...extra,
+      },
+      cached: false,
+    };
+  }
+
+  /**
+   * Stubs `POST /api/articles/[id]/enrich` in the browser. The live queue and the on-open
+   * trigger are off under Playwright (ENRICH_BACKGROUND_DISABLED, see playwright.config.ts),
+   * so the panel is driven through this route only; nothing here can reach Anthropic. Each
+   * call takes the next response from `responses` and records its parsed body.
+   */
+  async function stubEnrich(
+    page: Page,
+    id: number,
+    responses: Array<{ json: unknown; hold?: Promise<void> }>,
+  ) {
+    const bodies: unknown[] = [];
+    await page.route(`**/api/articles/${id}/enrich`, async (route) => {
+      bodies.push(route.request().postDataJSON());
+      const next = responses.shift();
+      if (!next) {
+        await route.fulfill({ status: 500, json: { error: 'unexpected enrich request' } });
         return;
       }
-      expect(route.request().postDataJSON()).toEqual({ articleId: id });
-      await route.fulfill({
-        json: { summary: 'A generated summary from the E2E stub.', cached: false },
-      });
+      if (next.hold) await next.hold;
+      await route.fulfill({ status: 200, json: next.json });
     });
-    await openReader(page, id);
+    return bodies;
+  }
+
+  /** A pending enrich response whose reply waits until `release()` is called. */
+  function held() {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { hold, release };
+  }
+
+  const summarySection = (page: Page) =>
+    panel(page).locator('section', { has: page.getByRole('heading', { name: 'Summary' }) });
+  const tagsSection = (page: Page) =>
+    panel(page).locator('section', { has: page.getByRole('heading', { name: 'Tags' }) });
+
+  /**
+   * Opens the panel and skips the test when the server has no Anthropic key (Generate is
+   * gated on a configured key, which the reused local dev server may not have).
+   */
+  async function openPanelWithAi(page: Page) {
     await trigger(page).click();
     await expectPanelOpen(page, true);
-
-    const summary = panel(page).locator('section', {
-      has: page.getByRole('heading', { name: 'Summary' }),
-    });
+    const summary = summarySection(page);
     const settingsHint = summary.getByRole('link', { name: /add an anthropic api key/i });
-    const generate = summary.getByRole('button', { name: 'Generate' });
-    await expect(settingsHint.or(generate)).toBeVisible();
+    const generating = summary.getByRole('status');
+    const generate = summary.getByRole('button', { name: 'Generate', exact: true });
+    await expect(settingsHint.or(generating).or(generate).first()).toBeVisible();
     if (await settingsHint.isVisible()) {
-      // Generate is gated on a configured key, which the server under test may not have
       await expect(settingsHint).toHaveAttribute('href', '/settings');
       test.skip(true, 'No Anthropic API key configured on the reused dev server');
     }
+  }
 
-    await page.evaluate(() => ((window as { __noReload?: boolean }).__noReload = true));
-    await generate.click();
-    await expect(summary.getByTestId('panel-text-block')).toHaveText(
-      'A generated summary from the E2E stub.',
+  /** Clicks Generate: the on-open trigger is off under ENRICH_BACKGROUND_DISABLED. */
+  async function generate(page: Page) {
+    await summarySection(page).getByRole('button', { name: 'Generate', exact: true }).click();
+  }
+
+  test('Generate on an unenriched RSS article shows Generating…, then the summary and tags, without a reload', async ({
+    page,
+  }) => {
+    const feedRes = await page.request.post('/api/sources', {
+      data: {
+        type: 'rss_feed',
+        name: `E2E Enrich Feed ${Date.now()}`,
+        feedUrl: `https://example.com/e2e-enrich-${Date.now()}-${Math.random()}.xml`,
+      },
+    });
+    expect(feedRes.ok()).toBe(true);
+    const { source } = await feedRes.json();
+    const id = await createArticle(page, 'E2E Context Panel Enrich', LONG_HTML, {
+      sourceId: source.id,
+    });
+    const pending = held();
+    const bodies = await stubEnrich(page, id, [
+      {
+        hold: pending.hold,
+        json: enrichedBody(id, '**Bottom line.** Generated by the E2E stub.\n\n- one point', [
+          'e2e',
+          'Testing',
+        ]),
+      },
+    ]);
+
+    try {
+      await openReader(page, id);
+      await page.evaluate(() => ((window as { __noReload?: boolean }).__noReload = true));
+      await openPanelWithAi(page);
+      await generate(page);
+
+      await expect(summarySection(page).getByRole('status')).toHaveText(/Generating…/);
+      await expect(tagsSection(page).getByRole('status')).toHaveText(/Generating…/);
+      pending.release();
+
+      const block = summarySection(page).getByTestId('panel-text-block');
+      await expect(block).toContainText('Generated by the E2E stub.');
+      // Rendered as markdown, not as literal asterisks
+      await expect(block.locator('strong')).toHaveText('Bottom line.');
+      await expect(block.locator('li')).toHaveText(['one point']);
+      await expect(tagsSection(page).getByRole('listitem')).toHaveText(['e2e', 'Testing']);
+      await expect(summarySection(page).getByRole('status')).toHaveCount(0);
+      expect(bodies).toEqual([{ force: false }]);
+      expect(await page.evaluate(() => (window as { __noReload?: boolean }).__noReload)).toBe(true);
+    } finally {
+      await page.request.delete(`/api/sources/${source.id}`).catch(() => {});
+    }
+  });
+
+  test('Regenerate replaces the summary and tags with a forced run', async ({ page }) => {
+    const id = await createArticle(page, 'E2E Context Panel Regenerate');
+    const bodies = await stubEnrich(page, id, [
+      { json: enrichedBody(id, 'First summary.', ['first']) },
+      { json: enrichedBody(id, 'Second summary.', ['second']) },
+    ]);
+    await openReader(page, id);
+    await openPanelWithAi(page);
+    await generate(page);
+    await expect(summarySection(page).getByTestId('panel-text-block')).toHaveText('First summary.');
+
+    const regenerate = summarySection(page).getByRole('button', {
+      name: 'Regenerate summary and tags',
+    });
+    await regenerate.click();
+
+    await expect(summarySection(page).getByTestId('panel-text-block')).toHaveText(
+      'Second summary.',
     );
-    await expect(generate).toHaveCount(0);
-    expect(await page.evaluate(() => (window as { __noReload?: boolean }).__noReload)).toBe(true);
+    await expect(tagsSection(page).getByRole('listitem')).toHaveText(['second']);
+    await expect(regenerate).toBeEnabled();
+    expect(bodies).toEqual([{ force: false }, { force: true }]);
+  });
+
+  test('a truncated summary carries the truncation note', async ({ page }) => {
+    const id = await createArticle(page, 'E2E Context Panel Truncated');
+    await stubEnrich(page, id, [
+      { json: enrichedBody(id, 'Only the first part.', ['partial'], { enrichTruncated: true }) },
+    ]);
+    await openReader(page, id);
+    await openPanelWithAi(page);
+    await generate(page);
+
+    await expect(summarySection(page).getByTestId('panel-text-block')).toHaveText(
+      'Only the first part.',
+    );
+    await expect(summarySection(page).getByTestId('enrich-truncated-note')).toHaveText(
+      'Summary covers the first part of this document only.',
+    );
   });
 });
 
@@ -461,6 +596,10 @@ test.describe(
       await sheetTrigger(page).tap();
       await expect(sheet(page)).toBeVisible();
       await expect(sheetTrigger(page)).toHaveAttribute('aria-expanded', 'true');
+      // `toBeVisible` passes while the sheet is still sliding in from below the viewport
+      // (250ms, no fill mode), so a bounding box read now would put touch points off the
+      // body. Wait until the sheet is at rest.
+      await expect(sheet(page)).toHaveCSS('transform', 'none');
     }
 
     /** Makes the sheet body overflow so it can scroll (the v1 placeholder content is short). */

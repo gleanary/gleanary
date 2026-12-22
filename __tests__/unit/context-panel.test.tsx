@@ -257,6 +257,33 @@ describe('ContextPanel content registration (portal)', () => {
     expect(within(panel()).getByText('two')).toBeTruthy();
   });
 
+  it('renders a section action next to the section label', () => {
+    const tabs: ContextPanelTab[] = [
+      {
+        id: 'details',
+        label: 'Details',
+        sections: [
+          {
+            id: 'summary',
+            label: 'Summary',
+            action: <button>regenerate</button>,
+            content: 'the summary',
+          },
+          { id: 'tags', label: 'Tags', content: 'the tags' },
+        ],
+      },
+    ];
+    render(
+      <AppShell sidebarData={{} as SidebarData}>
+        <ContextPanelPortal title="Details" tabs={tabs} />
+      </AppShell>,
+    );
+    const summary = within(panel()).getByRole('heading', { name: 'Summary' }).closest('section')!;
+    expect(within(summary).getByRole('button', { name: 'regenerate' })).toBeTruthy();
+    const tags = within(panel()).getByRole('heading', { name: 'Tags' }).closest('section')!;
+    expect(within(tags).queryByRole('button')).toBeNull();
+  });
+
   it('hides the trigger and panel without content, and drops the margin even if open', () => {
     const { rerender } = renderShell();
     mouseClick(trigger());

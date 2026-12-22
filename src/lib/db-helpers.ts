@@ -392,10 +392,12 @@ const ARTICLE_TAG_VOCABULARY_LIMIT = 200;
  * spelling wins) and limited to the {@link ARTICLE_TAG_VOCABULARY_LIMIT} most frequent
  * (counted once per article), ties broken by first use. Article tags are their own vocabulary: the highlight `tags`
  * table is not read. Malformed `ai_tags` values are skipped without logging.
- * @param articleId - The article being tagged (its own previous tags are left out)
+ * @param exclude - The article being tagged, or the articles of one batch (their own previous
+ *   tags are left out)
  * @returns Map from lower-cased name to its existing spelling, most frequent first
  */
-export function getArticleTagVocabulary(articleId: number): Map<string, string> {
+export function getArticleTagVocabulary(exclude: number | number[]): Map<string, string> {
+  const excluded = Array.isArray(exclude) ? exclude : [exclude];
   // One aggregate over json_each instead of loading every article's ai_tags into JS.
   // json_each errors on malformed JSON and a `WHERE json_valid(...)` filter is not
   // guaranteed to run first, hence the CASE guard. With exactly one min() aggregate,
@@ -405,7 +407,7 @@ export function getArticleTagVocabulary(articleId: number): Map<string, string> 
     SELECT trim(j.value) AS name, count(DISTINCT ${articles.id}) AS n, min(${articles.id} * 4294967296 + j.key) AS first_seen
     FROM ${articles},
       json_each(CASE WHEN json_valid(${articles.aiTags}) THEN ${articles.aiTags} ELSE '[]' END) AS j
-    WHERE ${articles.aiTags} IS NOT NULL AND ${articles.id} != ${articleId}
+    WHERE ${articles.aiTags} IS NOT NULL AND ${excluded.length > 0 ? notInArray(articles.id, excluded) : sql`1`}
       AND j.type = 'text' AND trim(j.value) != ''
     GROUP BY lower(trim(j.value))
     ORDER BY n DESC, first_seen

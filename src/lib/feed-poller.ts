@@ -6,6 +6,7 @@ import { sources, articles } from '@/db/schema';
 import { parseArticleFromUrl } from '@/lib/article-parser';
 import { safeFetchText } from '@/lib/fetch-utils';
 import { logger } from '@/lib/logger';
+import { withIngestionRun } from '@/lib/ingestion-run';
 import type { Source, PollResult } from '@/types';
 
 export type { PollResult } from '@/types';
@@ -17,11 +18,17 @@ const USER_AGENT = 'ReadwiseClone/1.0 (compatible; feed-poller)';
 const parser = new RssParser();
 
 /**
- * Polls a single RSS feed source, fetches new entries, and saves them as articles.
+ * Polls a single RSS feed source, fetches new entries, and saves them as articles. One call
+ * is one ingestion run: the enrichment hook gets the new ids once, on every exit path.
  * @param source - The source record to poll (must be type='rss_feed' with a feedUrl)
  * @returns Poll result with counts and any errors
  */
-export async function pollFeed(source: Source): Promise<PollResult> {
+export function pollFeed(source: Source): Promise<PollResult> {
+  return withIngestionRun((newIds) => pollFeedInto(source, newIds));
+}
+
+/** `pollFeed` proper; pushes the id of every inserted article into `newIds` as it goes. */
+async function pollFeedInto(source: Source, newIds: number[]): Promise<PollResult> {
   const result: PollResult = {
     feedId: source.id,
     feedName: source.name,
@@ -124,7 +131,8 @@ export async function pollFeed(source: Source): Promise<PollResult> {
     try {
       const parsed = await parseArticleFromUrl(itemUrl);
 
-      db.insert(articles)
+      const inserted = db
+        .insert(articles)
         .values({
           url: parsed.url,
           title: parsed.title || item.title || itemUrl,
@@ -141,7 +149,9 @@ export async function pollFeed(source: Source): Promise<PollResult> {
           publishedAt: parsed.publishedAt || item.pubDate || item.isoDate || null,
           status: 'inbox',
         })
-        .run();
+        .returning({ id: articles.id })
+        .get()!;
+      newIds.push(inserted.id);
 
       result.newArticles++;
       logger.info(

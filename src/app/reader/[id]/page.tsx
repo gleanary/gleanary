@@ -1,5 +1,6 @@
 import { cache } from 'react';
 import { notFound } from 'next/navigation';
+import { isEnrichBackgroundDisabled } from '@/lib/enrichment';
 import { eq, desc } from 'drizzle-orm';
 import { db } from '@/db';
 import { articles, highlights, sources } from '@/db/schema';
@@ -69,6 +70,7 @@ export default async function ReaderPage({ params, searchParams }: ReaderPagePro
   const showOpenOriginal = !article.url.startsWith('newsletter://');
 
   const ttsEnabled = !!getConfig('inworld_api_key') || config.tts.mock;
+  const aiAvailable = !!getConfig('anthropic_api_key');
 
   let aiCleanupAvailable = true;
   if (article.originalFilePath) {
@@ -82,7 +84,11 @@ export default async function ReaderPage({ params, searchParams }: ReaderPagePro
       articleId={article.id}
       initialStatus={article.status as ArticleStatus}
     >
-      <ArticleProvider initialArticle={article}>
+      <ArticleProvider
+        initialArticle={article}
+        aiAvailable={aiAvailable}
+        enrichOnOpen={aiAvailable && !isEnrichBackgroundDisabled()}
+      >
         <TTSProvider
           ttsEnabled={ttsEnabled}
           articleId={article.id}
@@ -92,10 +98,7 @@ export default async function ReaderPage({ params, searchParams }: ReaderPagePro
               : null
           }
         >
-          <ReaderContextPanel
-            sourceName={source?.name ?? null}
-            aiAvailable={!!getConfig('anthropic_api_key')}
-          />
+          <ReaderContextPanel sourceName={source?.name ?? null} />
           <main className="px-4 pt-3 pb-6">
             <ReadingProgressBar />
             <ReaderToolbar ttsEnabled={ttsEnabled} showOpenOriginal={showOpenOriginal} />

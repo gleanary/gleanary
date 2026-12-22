@@ -41,6 +41,21 @@ describe('GET /api/usage/estimate', () => {
     expect(bodyWith.maxUsd - bodyNo.maxUsd).toBeCloseTo(0.1, 5);
   });
 
+  it('accepts a dated API id (the settings store them) by normalizing it', async () => {
+    const dated = await GET(
+      req(
+        '?model=claude-haiku-4-5-20251001&maxInputTokens=10000&minOutputTokens=100&maxOutputTokens=500&maxWebSearches=0',
+      ),
+    );
+    expect(dated.status).toBe(200);
+    const normalized = await GET(
+      req(
+        '?model=claude-haiku-4-5&maxInputTokens=10000&minOutputTokens=100&maxOutputTokens=500&maxWebSearches=0',
+      ),
+    );
+    expect(await dated.json()).toEqual(await normalized.json());
+  });
+
   it('rejects unknown model with 422', async () => {
     const res = await GET(
       req(

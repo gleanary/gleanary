@@ -4,7 +4,8 @@ import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ArticleProvider, useArticle } from '@/components/reader/article-context';
 import { GenerateAction } from '@/components/context-panel/generate-action';
-import type { Article } from '@/types';
+import type { Article, EnrichedArticleView, EnrichStatus } from '@/types';
+import { enrichedArticleResponse } from '../mocks/enrich-fixtures';
 
 // The widget fetches relative URLs, which MSW cannot intercept in Node: stub fetch.
 const fetchMock = vi.fn<typeof fetch>();
@@ -17,7 +18,16 @@ afterEach(() => {
 
 // Typo-safe partial fixture (see reading-progress-bar.test.tsx)
 function makeArticle(fields: Partial<Article>): Article {
-  return fields as Article;
+  return {
+    id: 100,
+    status: 'inbox',
+    aiSummary: null,
+    aiTags: null,
+    enrichStatus: 'none',
+    enrichTruncated: false,
+    enrichedAt: null,
+    ...fields,
+  } as Article;
 }
 
 const ARTICLE_ID = 100;
@@ -27,6 +37,14 @@ function jsonResponse(status: number, body: unknown): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+/** A successful enrich response for the fixture article. */
+function enriched(summary: string, extra: Partial<EnrichedArticleView> = {}) {
+  return jsonResponse(
+    200,
+    enrichedArticleResponse(ARTICLE_ID, summary, ['ai', 'Databases'], extra),
+  );
 }
 
 /** Makes the next fetch hang until `resolve` is called with a response. */
@@ -51,13 +69,19 @@ function deferFetch() {
 function ArticleProbe() {
   const { article } = useArticle();
   return (
-    <output data-testid="probe">
-      {JSON.stringify({ id: article.id, aiSummary: article.aiSummary, aiTags: article.aiTags })}
-    </output>
+    <span data-testid="probe">
+      {JSON.stringify({
+        id: article.id,
+        aiSummary: article.aiSummary,
+        aiTags: article.aiTags,
+        enrichStatus: article.enrichStatus,
+        enrichTruncated: article.enrichTruncated,
+      })}
+    </span>
   );
 }
 
-/** Counts renders of a `useArticle()` consumer that does not read Generate state. */
+/** Counts renders of a `useArticle()` consumer that does not read enrich state. */
 let articleConsumerRenders = 0;
 function ArticleRenderCounter() {
   useArticle();
@@ -66,82 +90,105 @@ function ArticleRenderCounter() {
 }
 
 function Harness({
-  kind,
-  articleId,
+  article,
   aiAvailable = true,
+  enrichOnOpen = aiAvailable,
 }: {
-  kind: 'summary' | 'tags';
-  articleId: number;
+  article: Partial<Article>;
   aiAvailable?: boolean;
+  enrichOnOpen?: boolean;
 }) {
   const [shown, setShown] = useState(true);
   return (
-    <ArticleProvider initialArticle={makeArticle({ id: articleId, aiSummary: null, aiTags: null })}>
+    <ArticleProvider
+      initialArticle={makeArticle(article)}
+      aiAvailable={aiAvailable}
+      enrichOnOpen={enrichOnOpen}
+    >
       <button onClick={() => setShown((s) => !s)}>toggle widget</button>
-      {shown && <GenerateAction kind={kind} aiAvailable={aiAvailable} />}
+      {shown && <GenerateAction hint="No summary yet." />}
       <ArticleProbe />
       <ArticleRenderCounter />
     </ArticleProvider>
   );
 }
 
-function renderAction(kind: 'summary' | 'tags' = 'summary', aiAvailable = true) {
-  const { unmount } = render(
-    <Harness kind={kind} articleId={ARTICLE_ID} aiAvailable={aiAvailable} />,
-  );
+/** Renders the widget on an article that will not auto-enrich (already failed). */
+function renderAction(aiAvailable = true, article: Partial<Article> = { enrichStatus: 'failed' }) {
+  const { unmount } = render(<Harness article={article} aiAvailable={aiAvailable} />);
   return unmount;
 }
 
-function probe(): { id: number; aiSummary: string | null; aiTags: string | null } {
+function probe(): {
+  id: number;
+  aiSummary: string | null;
+  aiTags: string | null;
+  enrichStatus: EnrichStatus;
+  enrichTruncated: boolean;
+} {
   return JSON.parse(screen.getByTestId('probe').textContent ?? '{}');
 }
 
 const generateButton = () => screen.getByRole('button', { name: 'Generate' });
-const pendingButton = () => screen.getByRole('button', { name: 'Generating…' });
+const pending = () => screen.getByRole('status');
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+
+function lastRequest(): { url: string; body: unknown } {
+  const [url, init] = fetchMock.mock.calls.at(-1)!;
+  return { url: String(url), body: JSON.parse(String(init?.body)) };
+}
 
 describe('GenerateAction', () => {
   it('idle: shows a hint and an enabled Generate button, without fetching', () => {
     renderAction();
     expect((generateButton() as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByText(/no summary yet/i)).toBeTruthy();
+    expect(screen.getByText('No summary yet.')).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('pending: disables the button with a spinner label and sends one request', () => {
+  it('pending: shows "Generating…" with a spinner and sends one enrich request', () => {
     renderAction();
     deferFetch();
 
     fireEvent.click(generateButton());
 
-    expect((pendingButton() as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(pendingButton());
+    expect(pending().textContent).toContain('Generating…');
+    expect(pending().querySelector('.animate-spin')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Generate' })).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('/api/ai/summarize');
-    expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({ articleId: ARTICLE_ID });
+    expect(lastRequest()).toEqual({
+      url: `/api/articles/${ARTICLE_ID}/enrich`,
+      body: { force: false },
+    });
   });
 
-  it('success: applies the summary through the article context', async () => {
+  it('forces the run on a done article, whose tags were all dropped', () => {
+    renderAction(true, { enrichStatus: 'done', aiSummary: '**Done.** No tags.', aiTags: '[]' });
+    deferFetch();
+
+    fireEvent.click(generateButton());
+
+    expect(lastRequest()).toEqual({
+      url: `/api/articles/${ARTICLE_ID}/enrich`,
+      body: { force: true },
+    });
+  });
+
+  it('success: applies the summary, tags and status through the article context', async () => {
     renderAction();
     const request = deferFetch();
 
     fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, { summary: 'A short summary.', cached: false }));
+    await request.resolve(enriched('A short summary.', { enrichTruncated: true }));
 
-    expect(probe().aiSummary).toBe('A short summary.');
-  });
-
-  it('success (tags): posts to the tag route and stores the tags as JSON', async () => {
-    renderAction('tags');
-    const request = deferFetch();
-
-    fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, { tags: ['ai', 'Databases'] }));
-
-    expect(fetchMock.mock.calls[0]![0]).toBe('/api/ai/tag');
-    expect(probe()).toEqual({ id: ARTICLE_ID, aiSummary: null, aiTags: '["ai","Databases"]' });
+    expect(probe()).toEqual({
+      id: ARTICLE_ID,
+      aiSummary: 'A short summary.',
+      aiTags: '["ai","Databases"]',
+      enrichStatus: 'done',
+      enrichTruncated: true,
+    });
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('error: shows the API message inline with a Retry button that retries', async () => {
@@ -159,8 +206,9 @@ describe('GenerateAction', () => {
     const retry = deferFetch();
     click('Retry');
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(lastRequest().body).toEqual({ force: false });
     expect(screen.queryByRole('alert')).toBeNull();
-    await retry.resolve(jsonResponse(200, { summary: 'Second time lucky.', cached: false }));
+    await retry.resolve(enriched('Second time lucky.'));
 
     expect(probe().aiSummary).toBe('Second time lucky.');
   });
@@ -177,67 +225,20 @@ describe('GenerateAction', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
 
-  it('error: an empty tag suggestion is reported instead of silently resetting', async () => {
-    renderAction('tags');
-    const request = deferFetch();
-
-    fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, { tags: [] }));
-
-    expect(screen.getByRole('alert').textContent).toContain('No tags were suggested');
-    expect(probe().aiTags).toBeNull();
-  });
-
-  it('error: an empty summary is reported instead of silently resetting', async () => {
+  it('error: an unexpected response shape is rejected, not stored', async () => {
     renderAction();
     const request = deferFetch();
 
     fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, { summary: '', cached: false }));
-
-    expect(screen.getByRole('alert').textContent).toContain('No summary was generated');
-    expect(probe().aiSummary).toBeNull();
-  });
-
-  it('error: an unexpected tag response shape is rejected, not stored', async () => {
-    renderAction('tags');
-    const request = deferFetch();
-
-    fireEvent.click(generateButton());
-    await request.resolve(
-      jsonResponse(200, { tags: [{ id: 1, name: 'x', color: '#abc' }], created: [] }),
-    );
+    await request.resolve(jsonResponse(200, { summary: 'old route shape', cached: false }));
 
     expect(screen.getByRole('alert').textContent).toContain('Unexpected response from server');
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(probe().aiTags).toBeNull();
-  });
-
-  it('error: an unexpected summary response shape is rejected, not stored', async () => {
-    renderAction();
-    const request = deferFetch();
-
-    fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, { summary: 42, cached: true }));
-
-    expect(screen.getByRole('alert').textContent).toContain('Unexpected response from server');
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(probe().aiSummary).toBeNull();
-  });
-
-  it('error: a null body on a 200 is an unexpected response', async () => {
-    renderAction();
-    const request = deferFetch();
-
-    fireEvent.click(generateButton());
-    await request.resolve(jsonResponse(200, null));
-
-    expect(screen.getByRole('alert').textContent).toContain('Unexpected response from server');
     expect(probe().aiSummary).toBeNull();
   });
 
   it('unavailable: links to Settings and shows no button', () => {
-    renderAction('summary', false);
+    renderAction(false);
 
     const link = screen.getByRole('link', { name: /add an anthropic api key in settings/i });
     expect(link.getAttribute('href')).toBe('/settings');
@@ -251,8 +252,8 @@ describe('GenerateAction', () => {
 
     fireEvent.click(generateButton());
     click('toggle widget');
-    expect(screen.queryByRole('button', { name: 'Generating…' })).toBeNull();
-    await request.resolve(jsonResponse(200, { summary: 'Outlived the widget.', cached: false }));
+    expect(screen.queryByRole('status')).toBeNull();
+    await request.resolve(enriched('Outlived the widget.'));
 
     expect(probe().aiSummary).toBe('Outlived the widget.');
   });
@@ -265,9 +266,9 @@ describe('GenerateAction', () => {
     click('toggle widget');
     click('toggle widget');
 
-    expect((pendingButton() as HTMLButtonElement).disabled).toBe(true);
+    expect(pending().textContent).toContain('Generating…');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    await request.resolve(jsonResponse(200, { summary: 'Remounted.', cached: false }));
+    await request.resolve(enriched('Remounted.'));
     expect(probe().aiSummary).toBe('Remounted.');
   });
 
@@ -276,14 +277,14 @@ describe('GenerateAction', () => {
     const request = deferFetch();
 
     fireEvent.click(generateButton());
-    expect(pendingButton()).toBeTruthy();
+    expect(pending()).toBeTruthy();
     // Navigating to another article remounts the reader page, and with it the provider
     unmount();
-    await request.resolve(jsonResponse(200, { summary: 'For the old article.', cached: false }));
+    await request.resolve(enriched('For the old article.'));
 
     // The next visit starts from the server's article and an idle request
-    render(<Harness kind="summary" articleId={ARTICLE_ID} />);
-    expect(probe()).toEqual({ id: ARTICLE_ID, aiSummary: null, aiTags: null });
+    render(<Harness article={{ enrichStatus: 'failed' }} />);
+    expect(probe().aiSummary).toBeNull();
     expect(generateButton().hasAttribute('disabled')).toBe(false);
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -295,11 +296,91 @@ describe('GenerateAction', () => {
 
     fireEvent.click(generateButton());
 
-    expect(pendingButton()).toBeTruthy();
+    expect(pending()).toBeTruthy();
     expect(articleConsumerRenders).toBe(before);
-    await request.resolve(jsonResponse(200, { summary: 'Landed.', cached: false }));
+    await request.resolve(enriched('Landed.'));
     // The result changes the article, so article consumers render once more
     expect(articleConsumerRenders).toBe(before + 1);
     expect(probe().aiSummary).toBe('Landed.');
+  });
+});
+
+describe('ArticleProvider auto-enrich on mount (§2.5 lazy)', () => {
+  it.each<EnrichStatus>(['none', 'queued', 'batched'])(
+    'sends one enrich request on mount when the article is %s',
+    (enrichStatus) => {
+      deferFetch();
+
+      render(<Harness article={{ enrichStatus }} />);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(lastRequest()).toEqual({
+        url: `/api/articles/${ARTICLE_ID}/enrich`,
+        body: { force: false },
+      });
+      expect(pending().textContent).toContain('Generating…');
+    },
+  );
+
+  it.each<EnrichStatus>(['done', 'running', 'failed'])(
+    'does not trigger when the article is %s',
+    (enrichStatus) => {
+      render(<Harness article={{ enrichStatus }} />);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not trigger for a pending_review article even when it is unenriched', () => {
+    render(<Harness article={{ enrichStatus: 'none', status: 'pending_review' }} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Generate' })).toBeTruthy();
+  });
+
+  it('does not trigger without an Anthropic API key', () => {
+    render(<Harness article={{ enrichStatus: 'none' }} aiAvailable={false} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not trigger when the page turns it off (ENRICH_BACKGROUND_DISABLED), Generate still works', () => {
+    render(<Harness article={{ enrichStatus: 'none' }} enrichOnOpen={false} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    deferFetch();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trigger for a batched article that already has a summary (backfill re-stamp)', () => {
+    render(<Harness article={{ enrichStatus: 'batched', aiSummary: '**Legacy.** Kept.' }} />);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('runs once per article view: a widget remount and a re-render send nothing more', async () => {
+    const request = deferFetch();
+    const { rerender } = render(<Harness article={{ enrichStatus: 'none' }} />);
+
+    click('toggle widget');
+    click('toggle widget');
+    rerender(<Harness article={{ enrichStatus: 'none' }} />);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await request.resolve(enriched('Auto-generated.'));
+    expect(probe().aiSummary).toBe('Auto-generated.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failed auto-trigger shows the error with Retry instead of looping', async () => {
+    const request = deferFetch();
+    render(<Harness article={{ enrichStatus: 'none' }} />);
+
+    await request.resolve(jsonResponse(503, { error: 'Claude API: rate limited' }));
+
+    expect(screen.getByRole('alert').textContent).toContain('rate limited');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

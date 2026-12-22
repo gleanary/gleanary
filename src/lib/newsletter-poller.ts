@@ -10,6 +10,7 @@ import { convertHtmlToMarkdown } from '@/lib/html-to-markdown';
 import { computeWordCount, stripHtml, truncate } from '@/lib/text-utils';
 import { logger } from '@/lib/logger';
 import { getSetting } from '@/lib/settings';
+import { withIngestionRun } from '@/lib/ingestion-run';
 import type { ImapConnectErrorInfo, NewsletterPollResult } from '@/types';
 
 interface ImapConfig {
@@ -138,9 +139,18 @@ function generateNewsletterUrl(messageId: string): string {
  * Articles from pending senders are saved but excluded from the main inbox.
  * Blocked senders' emails are marked as read and skipped.
  * Approved senders' articles go directly to inbox.
+ *
+ * One call is one ingestion run: the enrichment hook gets the ids of the articles created
+ * with `status = 'inbox'` once, on every exit path; `pending_review` articles wait for
+ * sender approval.
  * @returns Poll result with counts and errors
  */
-export async function pollNewsletters(): Promise<NewsletterPollResult> {
+export function pollNewsletters(): Promise<NewsletterPollResult> {
+  return withIngestionRun(pollNewslettersInto);
+}
+
+/** `pollNewsletters` proper; pushes the id of every inbox article it inserts into `newInboxIds`. */
+async function pollNewslettersInto(newInboxIds: number[]): Promise<NewsletterPollResult> {
   const result: NewsletterPollResult = {
     newArticles: 0,
     skipped: 0,
@@ -327,7 +337,8 @@ export async function pollNewsletters(): Promise<NewsletterPollResult> {
         // Save article — status depends on source approval
         const articleStatus = source.isBlocked === false ? 'inbox' : 'pending_review';
 
-        db.insert(articles)
+        const inserted = db
+          .insert(articles)
           .values({
             url,
             title,
@@ -344,7 +355,9 @@ export async function pollNewsletters(): Promise<NewsletterPollResult> {
             publishedAt,
             status: articleStatus,
           })
-          .run();
+          .returning({ id: articles.id })
+          .get()!;
+        if (articleStatus === 'inbox') newInboxIds.push(inserted.id);
 
         // Update source lastReceivedAt
         db.update(sources)

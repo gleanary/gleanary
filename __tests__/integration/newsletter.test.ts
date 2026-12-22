@@ -20,6 +20,13 @@ vi.mock('@/lib/newsletter-poller', () => ({
   pollNewsletters: (...args: unknown[]) => mockPollNewsletters(...args),
 }));
 
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
+import { eq } from 'drizzle-orm';
 import { createTestDb } from './setup';
 import { db } from '@/db';
 import { sources, articles } from '@/db/schema';
@@ -234,6 +241,70 @@ describe('Newsletter API routes', () => {
         .from(articles)
         .all();
       expect(savedArticles[0]!.status).toBe('inbox');
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith([savedArticles[0]!.id]);
+    });
+
+    it('approval moves only pending_review articles and hands only those to the hook', async () => {
+      const testDb = db as ReturnType<typeof createTestDb>['db'];
+      const sourceId = testDb
+        .insert(sources)
+        .values({ type: 'newsletter', name: 'Mixed', senderAddress: 'mixed@example.com' })
+        .returning()
+        .get()!.id;
+      const pending = testDb
+        .insert(articles)
+        .values({
+          url: 'newsletter://pending',
+          title: 'Pending',
+          sourceId,
+          status: 'pending_review',
+        })
+        .returning()
+        .get()!;
+      const archived = testDb
+        .insert(articles)
+        .values({ url: 'newsletter://archived', title: 'Archived', sourceId, status: 'archived' })
+        .returning()
+        .get()!;
+
+      const req = createRequest('PATCH', `/api/newsletters/${sourceId}`, { isBlocked: false });
+      const res = await PATCH(req, { params: Promise.resolve({ id: String(sourceId) }) });
+      expect(res.status).toBe(200);
+
+      const statusOf = (id: number) =>
+        testDb.select({ status: articles.status }).from(articles).where(eq(articles.id, id)).get()!
+          .status;
+      expect(statusOf(pending.id)).toBe('inbox');
+      expect(statusOf(archived.id)).toBe('archived');
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith([pending.id]);
+    });
+
+    it('blocking or re-approving an already approved sender does not call the hook', async () => {
+      const testDb = db as ReturnType<typeof createTestDb>['db'];
+      const sourceId = testDb
+        .insert(sources)
+        .values({
+          type: 'newsletter',
+          name: 'Approved',
+          senderAddress: 'ok@example.com',
+          isBlocked: false,
+        })
+        .returning()
+        .get()!.id;
+      testDb
+        .insert(articles)
+        .values({ url: 'newsletter://ok', title: 'Ok', sourceId, status: 'inbox' })
+        .run();
+
+      await PATCH(createRequest('PATCH', `/api/newsletters/${sourceId}`, { isBlocked: false }), {
+        params: Promise.resolve({ id: String(sourceId) }),
+      });
+      await PATCH(createRequest('PATCH', `/api/newsletters/${sourceId}`, { isBlocked: true }), {
+        params: Promise.resolve({ id: String(sourceId) }),
+      });
+      expect(mockOnArticlesIngested).not.toHaveBeenCalled();
     });
 
     it('blocks a pending sender and deletes their articles', async () => {

@@ -21,6 +21,12 @@ vi.mock('@/lib/highlight-utils', () => ({
   replaceHighlightTags: mockReplaceHighlightTags,
 }));
 
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
+
 import { createTestDb } from './setup';
 import { db } from '@/db';
 import { sources, articles, highlights, tags } from '@/db/schema';
@@ -238,6 +244,46 @@ describe('runReadwiseImport', () => {
     const completeEvent = events.find((e) => (e as { event: string }).event === 'complete');
     expect((completeEvent as { data: { articles: number } }).data.articles).toBe(1);
     expect((completeEvent as { data: { highlights: number } }).data.highlights).toBe(1);
+  });
+
+  it('hands every new article id to the enrichment hook once per run, skipping existing ones', async () => {
+    mockOnArticlesIngested.mockClear();
+    const doc = (id: string) =>
+      makeArticleDoc({ id, url: `https://example.com/${id}`, source_url: null });
+    mockFetch([makeListPage([doc('doc-a')])]);
+    await runReadwiseImport('test-token', 'full', () => {});
+    const first = getArticle('rdr_doc-a')!.id;
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([first]);
+
+    mockOnArticlesIngested.mockClear();
+    mockFetch([
+      makeListPage([
+        doc('doc-a'),
+        doc('doc-b'),
+        doc('doc-c'),
+        makeHighlightDoc({ id: 'hl-b', parent_id: 'doc-b' }),
+      ]),
+    ]);
+    await runReadwiseImport('test-token', 'full', () => {});
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([
+      getArticle('rdr_doc-b')!.id,
+      getArticle('rdr_doc-c')!.id,
+    ]);
+  });
+
+  it('calls the enrichment hook on the way out of a failed run', async () => {
+    mockOnArticlesIngested.mockClear();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      headers: new Headers(),
+    } as Response);
+    await expect(runReadwiseImport('test-token', 'full', () => {})).rejects.toThrow();
+    expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+    expect(mockOnArticlesIngested).toHaveBeenCalledWith([]);
   });
 
   it('stores sanitized html_content on the article', async () => {

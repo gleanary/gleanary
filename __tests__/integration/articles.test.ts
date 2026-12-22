@@ -12,6 +12,11 @@ vi.mock('@/lib/pdf-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/pdf-storage')>();
   return { ...actual, deletePdf: mockDeletePdf, deletePdfImages: mockDeletePdfImages };
 });
+const mockOnArticlesIngested = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/enrichment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment')>()),
+  onArticlesIngested: mockOnArticlesIngested,
+}));
 
 import { eq } from 'drizzle-orm';
 import { articles } from '@/db/schema';
@@ -63,9 +68,19 @@ describe('Articles API', () => {
       expect(body.article.id).toBeDefined();
     });
 
-    it('returns 422 for missing required fields', async () => {
+    it('hands the new id to the enrichment hook', async () => {
+      mockOnArticlesIngested.mockClear();
+      const res = await createArticle(jsonReq('POST', '/api/articles', validArticle));
+      const body = await res.json();
+      expect(mockOnArticlesIngested).toHaveBeenCalledTimes(1);
+      expect(mockOnArticlesIngested).toHaveBeenCalledWith([body.article.id]);
+    });
+
+    it('returns 422 for missing required fields and does not call the enrichment hook', async () => {
+      mockOnArticlesIngested.mockClear();
       const res = await createArticle(jsonReq('POST', '/api/articles', { title: 'No URL' }));
       expect(res.status).toBe(422);
+      expect(mockOnArticlesIngested).not.toHaveBeenCalled();
     });
 
     it('returns 422 for invalid URL', async () => {

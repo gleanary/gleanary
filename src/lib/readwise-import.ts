@@ -11,6 +11,7 @@ import { stripHtml, computeWordCount, truncate, parseDbTimestamp } from '@/lib/t
 import { logger } from '@/lib/logger';
 import { getOrCreateSingletonSource } from '@/lib/db-helpers';
 import { ExternalServiceError } from '@/lib/errors';
+import { withIngestionRun } from '@/lib/ingestion-run';
 
 // --- Readwise Reader API types ---
 
@@ -191,7 +192,9 @@ function extractContent(doc: ReaderDocument): {
 /**
  * Runs a full or incremental Readwise Reader import.
  * Fetches articles and highlights from the Reader API with inline HTML content.
- * Emits progress and complete events via the callback.
+ * Emits progress and complete events via the callback. One call is one ingestion run: the
+ * enrichment hook gets the new article ids once, on every exit path (a first sync of
+ * thousands of documents goes to the batch path through its bulk guard).
  * @param token - Readwise API token
  * @param mode - 'full' fetches all, 'incremental' fetches since last import
  * @param onProgress - Callback for SSE progress events
@@ -200,6 +203,16 @@ export async function runReadwiseImport(
   token: string,
   mode: 'full' | 'incremental',
   onProgress: ProgressCallback,
+): Promise<void> {
+  return withIngestionRun((newIds) => runReadwiseImportInto(token, mode, onProgress, newIds));
+}
+
+/** `runReadwiseImport` proper; pushes the id of every created article into `newIds`. */
+async function runReadwiseImportInto(
+  token: string,
+  mode: 'full' | 'incremental',
+  onProgress: ProgressCallback,
+  newIds: number[],
 ): Promise<void> {
   const startTime = Date.now();
 
@@ -291,6 +304,7 @@ export async function runReadwiseImport(
         .get()!;
 
       articleId = created.id;
+      newIds.push(articleId);
       importedArticles++;
 
       logger.info(

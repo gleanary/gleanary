@@ -24,6 +24,7 @@ function isPriced(modelId: string): boolean {
   return (
     computeCost({
       model: modelId,
+      feature: 'chat',
       inputTokens: 1_000_000,
       outputTokens: 0,
       cacheReadTokens: 0,

@@ -38,8 +38,9 @@ PDF buffer  (from /api/upload multipart OR /api/articles/parse URL detection)
    → processPdfWithMistral(buffer, hash, articleId)
        ok:  UPDATE row (content fields, extraction_tier='mistral', aiCleanedAt=now)
             + recordPageBasedUsage(ai_clean_pdf, pagesProcessed, model)
-            + scheduleConceptIndex
        failed: row stays as inserted; response includes `warning: <reason>`
+   → onArticlesIngested([articleId])   (enrichment hook, after the OCR attempt whatever
+                                       its outcome; docs/modules/article-enrichment.md §2.5)
 ```
 
 ### Key modules

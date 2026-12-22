@@ -127,7 +127,11 @@ Operational (optional): `BETTERSTACK_SOURCE_TOKEN`, `LOG_LEVEL`, `PORT`,
 `REFORMAT_PROVIDER` (AI clean-up provider: `mistral` or `anthropic`),
 `PDF_DATA_DIR` (where uploaded PDFs are stored), `APP_BIND` (Docker host bind
 address, default `127.0.0.1`; set it in the shell when running `docker compose`,
-not in `.env`), `AUTH_DISABLED` (see Security).
+not in `.env`), `ENRICH_BACKGROUND_DISABLED` (set to `true` to turn off
+background article enrichment: the ingestion hook, the scheduler's recovery,
+sweep and batch steps, and the reader's on-open trigger; the manual Generate
+and Regenerate actions still work. The E2E config sets it),
+`AUTH_DISABLED` (see Security).
 
 ## Security
 

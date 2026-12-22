@@ -1,8 +1,5 @@
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
-import { eq } from 'drizzle-orm';
-import { db } from '@/db';
-import { articles } from '@/db/schema';
 import { logger } from '@/lib/logger';
 import { ExternalServiceError, ValidationError } from '@/lib/errors';
 import { getConfig } from '@/lib/settings';
@@ -17,8 +14,6 @@ import type {
 } from '@/types';
 import type { TrackingContext, UsageData } from '@/lib/ai-usage';
 
-import { normalizeTagName } from '@/lib/enrichment-core';
-
 /** Maximum content length sent to Claude (chars). ~100K chars ≈ ~25K tokens. */
 export const MAX_CONTENT_LENGTH = 100_000;
 
@@ -27,14 +22,6 @@ export const MAX_CONTENT_LENGTH = 100_000;
 export const MAX_REFORMAT_LENGTH = 50_000;
 
 // --- System Prompts ---
-
-/** System prompt for article summarization */
-export const SUMMARIZE_PROMPT =
-  'You are a reading assistant. Summarize the following article in 2-3 concise sentences. Focus on the key points and main argument. Return only the summary text, no prefixes or labels.';
-
-/** System prompt for auto-tagging articles */
-export const AUTO_TAG_PROMPT =
-  'You are a librarian. Given an article and a list of existing tags, suggest 2-5 tags that categorize this article. Prefer existing tags when they fit. For new tags, use lowercase kebab-case. Return ONLY a JSON array of tag name strings, e.g. ["tag-one", "tag-two"]. No other text.';
 
 /** System prompt for explaining a highlighted passage */
 export const EXPLAIN_PROMPT =
@@ -152,14 +139,15 @@ export function requireAnthropicApiKey(): string {
 }
 
 /**
- * Returns the Anthropic SDK client singleton.
+ * Returns the Anthropic SDK client singleton, also for callers that use SDK resources this
+ * module does not wrap (the enrichment batch path uses `messages.batches`).
  * The SDK resolves the API key per request, so a key changed in Settings applies
  * on the next call. The eager check keeps the 503: the SDK wraps errors thrown
  * by the key function in a generic AnthropicError.
  * @returns Anthropic client instance
  * @throws ExternalServiceError (503) when no API key is configured
  */
-function getClient(): Anthropic {
+export function getAnthropicClient(): Anthropic {
   requireAnthropicApiKey();
   _client ??= new Anthropic({
     apiKey: async () => requireAnthropicApiKey(),
@@ -186,41 +174,6 @@ export function truncateContent(content: string, limit = MAX_CONTENT_LENGTH): st
   if (content.length <= limit) return content;
   const suffix = '\n\n[Content truncated]';
   return content.slice(0, limit - suffix.length) + suffix;
-}
-
-/**
- * Parses Claude's tag suggestion response into a clean array of lowercase tag names.
- * Handles JSON embedded in surrounding text, deduplicates, and filters invalid entries.
- * @param response - Raw text response from Claude
- * @returns Array of cleaned, deduplicated tag name strings
- */
-export function parseTagsResponse(response: string): string[] {
-  if (!response) return [];
-
-  // Extract JSON array from response (may be surrounded by text)
-  const match = response.match(/\[[\s\S]*?\]/);
-  if (!match) return [];
-
-  try {
-    const parsed: unknown = JSON.parse(match[0]);
-    if (!Array.isArray(parsed)) return [];
-
-    const seen = new Set<string>();
-    const result: string[] = [];
-
-    for (const item of parsed) {
-      if (typeof item !== 'string') continue;
-      const cleaned = normalizeTagName(item);
-      if (!cleaned) continue;
-      if (seen.has(cleaned)) continue;
-      seen.add(cleaned);
-      result.push(cleaned);
-    }
-
-    return result;
-  } catch {
-    return [];
-  }
 }
 
 /** Valid thesis-highlight role values (inline to avoid circular imports with types) */
@@ -463,7 +416,7 @@ async function callClaudeBase(
   timeoutMs?: number,
   maxRetries?: number,
 ): Promise<ClaudeCallResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
   try {
     return await trackAiCall({ ...ctx, model }, async () => {
       const response = await client.messages.create(
@@ -557,8 +510,14 @@ export async function callClaude(
   return text;
 }
 
-/** Token usage of a completed message, in the shape `trackAiCall` records. */
-function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
+/**
+ * Token usage of a Claude response, as `ai_usage` records it.
+ * @param model - The model the request named (responses echo it, but the request id is the
+ *   one Settings knows)
+ * @param usage - The response's `usage` block
+ * @returns The usage data for `trackAiCall` or `recordAiUsage`
+ */
+export function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
   return {
     model,
     inputTokens: usage.input_tokens,
@@ -567,6 +526,20 @@ function usageOf(model: string, usage: Anthropic.Message['usage']): UsageData {
     cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
     webSearchCount: usage.server_tool_use?.web_search_requests ?? 0,
   };
+}
+
+/**
+ * Reads a forced tool-use response: the input of the first `tool_use` block named `toolName`
+ * (null when there is none) and the stop reason. Shared by the live call and the batch results.
+ * @param message - A Claude message (a live response or a batch result's message)
+ * @param toolName - The forced tool's name
+ * @returns The tool input and the stop reason
+ */
+export function toolCallResultOf(message: Anthropic.Message, toolName: string): ToolCallResult {
+  const block = message.content.find(
+    (b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === toolName,
+  );
+  return { input: block ? block.input : null, stopReason: message.stop_reason };
 }
 
 /**
@@ -587,22 +560,18 @@ export async function callClaudeTool(
   ctx: TrackingContext,
   options: { timeoutMs: number },
 ): Promise<ToolCallResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
   try {
     return await trackAiCall({ ...ctx, model: params.model }, async () => {
       const response = await client.messages.create(params, {
         timeout: options.timeoutMs,
         // The SDK default (2) combined with the scaled timeout would let one request hang
         // for about 15 minutes and re-send the full input each time. 0 under test, where
-        // getClient() also disables retries, so a mocked 5xx is not retried.
+        // getAnthropicClient() also disables retries, so a mocked 5xx is not retried.
         maxRetries: process.env.NODE_ENV === 'test' ? 0 : 1,
       });
-      const block = response.content.find(
-        (b): b is Anthropic.ToolUseBlock =>
-          b.type === 'tool_use' && b.name === params.tool_choice.name,
-      );
       return {
-        result: { input: block ? block.input : null, stopReason: response.stop_reason },
+        result: toolCallResultOf(response, params.tool_choice.name),
         usage: usageOf(params.model, response.usage),
       };
     });
@@ -652,7 +621,7 @@ export interface StreamResult {
  * @throws ExternalServiceError if the API call fails
  */
 export async function callClaudeStreaming(params: StreamParams): Promise<StreamResult> {
-  const client = getClient();
+  const client = getAnthropicClient();
 
   try {
     return await trackAiCall({ ...params.ctx, model: params.model }, async () => {
@@ -725,23 +694,4 @@ export async function generateConceptIndex(article: {
     resourceType: 'article',
     resourceId: article.id,
   });
-}
-
-/**
- * Fire-and-forget concept index generation. Non-blocking — errors are logged, not thrown.
- * @param articleId - Article ID for the DB update
- * @param articleRow - Article data passed to generateConceptIndex
- */
-export function scheduleConceptIndex(
-  articleId: number,
-  articleRow: Parameters<typeof generateConceptIndex>[0],
-): void {
-  generateConceptIndex(articleRow)
-    .then((aiIndex) => {
-      db.update(articles).set({ aiIndex }).where(eq(articles.id, articleId)).run();
-      logger.info({ event: 'ai_index_generated', articleId }, 'Concept index generated');
-    })
-    .catch((err) => {
-      logger.warn({ err, event: 'ai_index_failed', articleId }, 'Concept index generation failed');
-    });
 }

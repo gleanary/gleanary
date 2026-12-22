@@ -1,8 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
+  BATCH_DISCOUNT,
   computeCost,
   aggregateCost,
   estimateCost,
+  normalizeModelId,
   MODEL_PRICING,
   WEB_SEARCH_COST_USD,
 } from '@/lib/pricing';
@@ -13,6 +15,7 @@ describe('computeCost', () => {
   it('computes cost correctly for known model', () => {
     const row: UsageRow = {
       model: 'claude-sonnet-4-6',
+      feature: 'chat',
       inputTokens: 1_000_000,
       outputTokens: 1_000_000,
       cacheReadTokens: 1_000_000,
@@ -27,6 +30,7 @@ describe('computeCost', () => {
   it('adds web search cost', () => {
     const row: UsageRow = {
       model: 'claude-haiku-4-5',
+      feature: 'chat',
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
@@ -40,6 +44,7 @@ describe('computeCost', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
     const row: UsageRow = {
       model: 'claude-unknown-99',
+      feature: 'chat',
       inputTokens: 500_000,
       outputTokens: 500_000,
       cacheReadTokens: 0,
@@ -58,6 +63,7 @@ describe('computeCost', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
     const row: UsageRow = {
       model: 'claude-sonnet-5',
+      feature: 'chat',
       inputTokens: 1_000_000,
       outputTokens: 1_000_000,
       cacheReadTokens: 1_000_000,
@@ -78,6 +84,7 @@ describe('computeCost', () => {
   it('computes zero cost for all-zero tokens', () => {
     const row: UsageRow = {
       model: 'claude-opus-4-7',
+      feature: 'chat',
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
@@ -92,6 +99,7 @@ describe('computeCost — page-based models', () => {
   it('computes cost for mistral-ocr-4-0 at $0.004/page', () => {
     const row: UsageRow = {
       model: 'mistral-ocr-4-0',
+      feature: 'chat',
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
@@ -105,6 +113,7 @@ describe('computeCost — page-based models', () => {
   it('preserves historical rate for mistral-ocr-latest at $0.002/page', () => {
     const row: UsageRow = {
       model: 'mistral-ocr-latest',
+      feature: 'chat',
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
@@ -121,6 +130,7 @@ describe('aggregateCost', () => {
     const rows: UsageRow[] = [
       {
         model: 'claude-sonnet-4-6',
+        feature: 'chat',
         inputTokens: 1_000_000,
         outputTokens: 0,
         cacheReadTokens: 0,
@@ -129,6 +139,7 @@ describe('aggregateCost', () => {
       },
       {
         model: 'claude-haiku-4-5',
+        feature: 'chat',
         inputTokens: 1_000_000,
         outputTokens: 0,
         cacheReadTokens: 0,
@@ -143,6 +154,65 @@ describe('aggregateCost', () => {
 
   it('returns 0 for empty array', () => {
     expect(aggregateCost([])).toBe(0);
+  });
+});
+
+describe('normalizeModelId', () => {
+  it('strips the 8-digit date suffix of an API id and leaves other ids alone', () => {
+    expect(normalizeModelId('claude-haiku-4-5-20251001')).toBe('claude-haiku-4-5');
+    expect(normalizeModelId('claude-sonnet-5')).toBe('claude-sonnet-5');
+    expect(normalizeModelId('ministral-8b-2512')).toBe('ministral-8b-2512');
+  });
+});
+
+describe('batch discount', () => {
+  const tokens = {
+    inputTokens: 100_000,
+    outputTokens: 10_000,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    webSearchCount: 0,
+  };
+
+  it('computeCost halves an article_enrich_batch row and nothing else', () => {
+    const live = computeCost({ model: 'claude-sonnet-5', feature: 'article_enrich', ...tokens });
+    const batch = computeCost({
+      model: 'claude-sonnet-5',
+      feature: 'article_enrich_batch',
+      ...tokens,
+    });
+    expect(live).toBeGreaterThan(0);
+    expect(batch).toBeCloseTo(live * BATCH_DISCOUNT, 10);
+    expect(computeCost({ model: 'claude-sonnet-5', feature: 'chat', ...tokens })).toBeCloseTo(
+      live,
+      10,
+    );
+  });
+
+  it('estimateCost applies an optional discount to both bounds', () => {
+    const params = {
+      model: 'claude-sonnet-5' as const,
+      maxInputTokens: 10_000,
+      minOutputTokens: 100,
+      maxOutputTokens: 1_000,
+      maxWebSearches: 0,
+    };
+    const full = estimateCost(params);
+    const discounted = estimateCost({ ...params, discount: BATCH_DISCOUNT });
+    expect(discounted.minUsd).toBeCloseTo(full.minUsd * BATCH_DISCOUNT, 10);
+    expect(discounted.maxUsd).toBeCloseTo(full.maxUsd * BATCH_DISCOUNT, 10);
+    expect(discounted.estimatedDurationSec).toEqual(full.estimatedDurationSec);
+  });
+
+  it('estimateCost prices a dated API id once normalized', () => {
+    const result = estimateCost({
+      model: normalizeModelId('claude-haiku-4-5-20251001') as keyof typeof MODEL_PRICING,
+      maxInputTokens: 1_000,
+      minOutputTokens: 10,
+      maxOutputTokens: 100,
+      maxWebSearches: 0,
+    });
+    expect(result.maxUsd).toBeGreaterThan(0);
   });
 });
 

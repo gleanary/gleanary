@@ -15,6 +15,7 @@ import {
   SEARCH_ENTITY_TYPES,
   ENRICH_MODES,
   ENRICH_POLICY_SOURCE_TYPES,
+  ENRICH_BACKFILL_SCOPES,
 } from '@/types';
 import {
   ANTHROPIC_MODELS,
@@ -22,7 +23,8 @@ import {
   DRAFT_MODEL_IDS,
   ENRICH_MODEL_IDS,
 } from '@/lib/models';
-import { MODEL_PRICING } from '@/lib/pricing';
+import { ENRICH_BATCH_MAX_AGE_DAYS_LIMIT } from '@/lib/enrichment-core';
+import { MODEL_PRICING, normalizeModelId } from '@/lib/pricing';
 import type { RouteContext } from '@/types';
 import { ENCRYPTED_KEYS } from '@/lib/settings-schema';
 
@@ -336,13 +338,10 @@ export const searchSchema = z.object({
 
 // --- AI Features ---
 
-/** Validates request body containing a single articleId (used by summarize and auto-tag) */
+/** Validates request body containing a single articleId (used by clean and revert) */
 export const articleIdBodySchema = z.object({
   articleId: z.number().int().positive(),
 });
-
-/** Validates POST /api/ai/summarize request body */
-export const summarizeSchema = articleIdBodySchema;
 
 /** Validates POST /api/ai/clean request body */
 export const cleanArticleSchema = articleIdBodySchema;
@@ -350,19 +349,10 @@ export const cleanArticleSchema = articleIdBodySchema;
 /** Validates POST /api/ai/revert request body */
 export const revertArticleSchema = articleIdBodySchema;
 
-/** Validates POST /api/ai/tag request body */
-export const autoTagSchema = articleIdBodySchema;
-
 /** Validates POST /api/ai/index request body */
 export const indexSchema = z.object({
   articleId: z.number().int().positive(),
   force: z.boolean().optional().default(false),
-});
-
-/** Validates POST /api/ai/index/backfill request body */
-export const backfillSchema = z.object({
-  batchSize: z.number().int().min(1).max(50).optional().default(10),
-  limit: z.number().int().positive().optional(),
 });
 
 /** Validates POST /api/ai/explain request body */
@@ -414,6 +404,13 @@ export const enrichArticleSchema = z.object({
   force: z.boolean().optional(),
 });
 
+/** Validates POST /api/ai/enrich/backfill request body (`dryRun` defaults to true) */
+export const enrichBackfillSchema = z.object({
+  scope: z.enum(ENRICH_BACKFILL_SCOPES),
+  sourceTypes: z.array(sourceTypeEnum).min(1).optional(),
+  dryRun: z.boolean().default(true),
+});
+
 // --- Settings ---
 
 /** Enrichment model: an eligible registry API id (docs/modules/article-enrichment.md §2.2). */
@@ -438,7 +435,12 @@ const settingValueValidators: Partial<Record<string, z.ZodType>> = {
   enrich_language: z.string().regex(/^[a-z]{2}$/, 'Expected a two-letter ISO 639-1 code'),
   ...enrichPerSourceValidators,
   enrich_batch_min_articles: z.coerce.number().int().min(1).max(500).transform(String),
-  enrich_batch_max_age_days: z.coerce.number().int().min(1).max(30).transform(String),
+  enrich_batch_max_age_days: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(ENRICH_BATCH_MAX_AGE_DAYS_LIMIT)
+    .transform(String),
   enrich_bulk_threshold: z.coerce.number().int().min(1).max(1000).transform(String),
   enrich_max_input_tokens: z.coerce.number().int().min(10_000).max(500_000).transform(String),
 };
@@ -741,9 +743,9 @@ export const usageTopCallsQuerySchema = z.object({
 /** Model id enum derived from the MODEL_PRICING rate card (single source of truth) */
 const modelIdEnum = z.enum(Object.keys(MODEL_PRICING) as [string, ...string[]]);
 
-/** Validates GET /api/usage/estimate query params */
+/** Validates GET /api/usage/estimate query params; `model` may be a dated API id */
 export const usageEstimateQuerySchema = z.object({
-  model: modelIdEnum,
+  model: z.string().transform(normalizeModelId).pipe(modelIdEnum),
   maxInputTokens: z.coerce.number().int().min(0),
   minOutputTokens: z.coerce.number().int().min(0),
   maxOutputTokens: z.coerce.number().int().min(0),

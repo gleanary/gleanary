@@ -67,6 +67,41 @@ describe('TextBlock', () => {
     const { container } = render(<TextBlock value={null} />);
     expect(container.innerHTML).toBe('');
   });
+
+  describe('variant="markdown" (the enrichment summary, article-enrichment.md §8)', () => {
+    it('renders markdown as sanitized HTML', () => {
+      render(
+        <TextBlock
+          variant="markdown"
+          value={'**Bottom line.** It works.\n\n- first point\n- second point'}
+        />,
+      );
+      const block = screen.getByTestId('panel-text-block');
+      expect(block.querySelector('strong')?.textContent).toBe('Bottom line.');
+      expect(block.querySelectorAll('li')).toHaveLength(2);
+      expect(block.textContent).not.toContain('**');
+    });
+
+    it('strips scripts and event handlers from the markdown output', () => {
+      render(
+        <TextBlock
+          variant="markdown"
+          value={'<img src=x onerror="alert(1)"><script>alert(2)</script>**ok**'}
+        />,
+      );
+      const block = screen.getByTestId('panel-text-block');
+      expect(block.querySelector('script')).toBeNull();
+      expect(block.querySelector('[onerror]')).toBeNull();
+      expect(block.innerHTML).not.toContain('onerror');
+      expect(block.querySelector('strong')?.textContent).toBe('ok');
+    });
+
+    it('renders the empty state when the value is empty', () => {
+      render(<TextBlock variant="markdown" value="" emptyState={<span>nothing yet</span>} />);
+      expect(screen.getByText('nothing yet')).toBeTruthy();
+      expect(screen.queryByTestId('panel-text-block')).toBeNull();
+    });
+  });
 });
 
 describe('TagList', () => {

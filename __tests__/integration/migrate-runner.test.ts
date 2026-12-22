@@ -17,7 +17,7 @@ const DRIZZLE = path.join(ROOT, 'drizzle');
 const JOURNAL = JSON.parse(
   fs.readFileSync(path.join(DRIZZLE, 'meta', '_journal.json'), 'utf-8'),
 ) as {
-  entries: { tag: string; when: number }[];
+  entries: { idx: number; tag: string; when: number }[];
 };
 
 /** Run scripts/migrate.mjs against the given DB file, returning stdout. Throws on non-zero exit. */
@@ -86,6 +86,15 @@ function trackedRows(dbPath: string): { hash: string; created_at: number }[] {
   db.close();
   return rows;
 }
+
+describe('drizzle/meta/_journal.json', () => {
+  it('has contiguous idx and strictly increasing when (the runner skips a migration whose when is not newer than the last applied one)', () => {
+    JOURNAL.entries.forEach((entry, i) => {
+      expect(entry.idx).toBe(i);
+      if (i > 0) expect(entry.when).toBeGreaterThan(JOURNAL.entries[i - 1]!.when);
+    });
+  });
+});
 
 describe('scripts/migrate.mjs CLI and hash-format tracking', () => {
   let dir: string;

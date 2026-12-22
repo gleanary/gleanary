@@ -23,8 +23,10 @@ import {
   getOrCreateSingletonSource,
   resolveArticleSourceId,
   listSidebarFeeds,
+  getArticleTagVocabulary,
 } from '@/lib/db-helpers';
 import { NotFoundError, ValidationError } from '@/lib/errors';
+import { logger } from '@/lib/logger';
 import {
   articles,
   sources,
@@ -34,6 +36,7 @@ import {
   thesisResearch,
   chatSessions,
   drafts,
+  tags,
 } from '@/db/schema';
 import { eq } from 'drizzle-orm';
 import { insertTestArticle, webSaveSourceId } from './setup';
@@ -449,6 +452,97 @@ describe('articlesBySourceType / articlesExcludingSourceType', () => {
     const rows = db().select().from(articles).where(articlesBySourceType('rss_feed')).all();
 
     expect(rows.map((a) => a.title).sort()).toEqual(['From RSS', 'From deleted feed']);
+  });
+});
+
+// =============================================================================
+// Article tag vocabulary (the enrichment prompt's "existing tags" hint)
+// =============================================================================
+
+describe('getArticleTagVocabulary', () => {
+  /** Seeds an article whose ai_tags column holds `aiTags` verbatim. */
+  function seedTagged(aiTags: string | null) {
+    return seedArticle({ aiTags }).id;
+  }
+
+  it("offers other articles' tags de-duplicated case-insensitively, first spelling first", () => {
+    const own = seedTagged(JSON.stringify(['Own Tag']));
+    seedTagged(JSON.stringify(['Machine Learning', 'AI']));
+    seedTagged(JSON.stringify(['ai', 'Databases']));
+    seedTagged('not json');
+
+    const vocabulary = getArticleTagVocabulary(own);
+
+    expect([...vocabulary.values()]).toHaveLength(3);
+    expect([...vocabulary.values()]).toEqual(
+      expect.arrayContaining(['Machine Learning', 'Databases']),
+    );
+    expect(vocabulary.get('ai')).toBe('AI');
+    expect(vocabulary.get('own tag')).toBeUndefined();
+  });
+
+  it('trims spellings and keys them by trimmed lower case', () => {
+    const own = seedTagged(null);
+    seedTagged(JSON.stringify(['Testing ', '  ']));
+
+    expect([...getArticleTagVocabulary(own)]).toEqual([['testing', 'Testing']]);
+  });
+
+  it('skips malformed ai_tags without logging a warning', () => {
+    const own = seedTagged(null);
+    seedTagged(JSON.stringify(['Kept']));
+    seedTagged('not json');
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
+
+    const vocabulary = getArticleTagVocabulary(own);
+    const events = warnSpy.mock.calls.map((c) => (c[0] as { event?: string })?.event);
+    warnSpy.mockRestore();
+
+    expect([...vocabulary.values()]).toEqual(['Kept']);
+    expect(events).not.toContain('ai_tags_malformed');
+  });
+
+  it('merges non-ASCII case variants into one entry, first-seen spelling wins', () => {
+    const own = seedTagged(null);
+    seedTagged(JSON.stringify(['Économie']));
+    seedTagged(JSON.stringify(['économie']));
+
+    expect([...getArticleTagVocabulary(own).values()]).toEqual(['Économie']);
+  });
+
+  it('keeps only the 200 most frequent tags, counted once per article', () => {
+    const own = seedTagged(null);
+    seedTagged(JSON.stringify(['Dup', 'Dup', 'dup']));
+    const many = Array.from({ length: 201 }, (_, i) => `tag-${i}`);
+    seedTagged(JSON.stringify(many));
+    seedTagged(JSON.stringify(['tag-200']));
+    seedTagged(JSON.stringify(['Pop']));
+    seedTagged(JSON.stringify(['Pop']));
+
+    const values = [...getArticleTagVocabulary(own).values()];
+
+    expect(values).toHaveLength(200);
+    // tag-200 and Pop are used by two articles each, so they rank first; Dup counts once
+    // and keeps its first-use rank among the single-use tags, so the last ones are cut
+    expect(values.slice(0, 2).sort()).toEqual(['Pop', 'tag-200']);
+    expect(values[2]).toBe('Dup');
+    expect(values).not.toContain('tag-199');
+  });
+
+  it('leaves out the previous tags of every excluded article (a batch)', () => {
+    const a = seedTagged(JSON.stringify(['Stale A']));
+    const b = seedTagged(JSON.stringify(['Stale B']));
+    seedTagged(JSON.stringify(['Fresh']));
+
+    expect([...getArticleTagVocabulary([a, b]).values()]).toEqual(['Fresh']);
+    expect([...getArticleTagVocabulary(a).values()].sort()).toEqual(['Fresh', 'Stale B']);
+  });
+
+  it('does not read the highlight tags table', () => {
+    const own = seedTagged(null);
+    db().insert(tags).values({ name: 'Testing' }).run();
+
+    expect(getArticleTagVocabulary(own).size).toBe(0);
   });
 });
 

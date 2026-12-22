@@ -8,6 +8,7 @@ import { setupAuthEnv } from '../mocks/auth-env';
 import { GET, PATCH } from '@/app/api/settings/route';
 import { clearSettingsCache, getConfig } from '@/lib/settings';
 import { DEFAULT_ENRICH_MODEL, ENRICH_MODEL_IDS } from '@/lib/models';
+import { ENRICH_BATCH_MAX_AGE_DAYS_LIMIT } from '@/lib/enrichment-core';
 
 function patch(settings: Record<string, string>) {
   return PATCH(
@@ -50,7 +51,7 @@ describe('enrichment settings', () => {
       enrich_mode_rss_feed: 'batch',
       enrich_model_upload: other,
       enrich_batch_min_articles: '500',
-      enrich_batch_max_age_days: '30',
+      enrich_batch_max_age_days: String(ENRICH_BATCH_MAX_AGE_DAYS_LIMIT),
       enrich_bulk_threshold: '1000',
       enrich_max_input_tokens: '10000',
     });
@@ -70,7 +71,10 @@ describe('enrichment settings', () => {
 
   it.each([
     ['out-of-range batch minimum', { enrich_batch_min_articles: '0' }],
-    ['out-of-range batch age', { enrich_batch_max_age_days: '31' }],
+    [
+      'out-of-range batch age',
+      { enrich_batch_max_age_days: String(ENRICH_BATCH_MAX_AGE_DAYS_LIMIT + 1) },
+    ],
     ['out-of-range bulk threshold', { enrich_bulk_threshold: '1001' }],
     ['input tokens below the minimum', { enrich_max_input_tokens: '9999' }],
     ['input tokens above the maximum', { enrich_max_input_tokens: '500001' }],

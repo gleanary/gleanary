@@ -52,7 +52,7 @@ describe('handleApiError', () => {
   it('returns 503 for ExternalServiceError (default statusCode)', async () => {
     const response = handleApiError(
       new ExternalServiceError('Claude API', 'rate limited'),
-      'POST /api/ai/summarize',
+      'POST /api/ai/explain',
     );
     expect(response.status).toBe(503);
     const body = await response.json();
