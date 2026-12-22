@@ -97,13 +97,25 @@ export interface SubmitBatchResult {
   skipped: number;
 }
 
+const HAS_SUMMARY_SQL = sql`${articles.aiSummary} is not null and trim(${articles.aiSummary}) != ''`;
+
 /**
- * Status an article released by the batch path goes back to: `done` when it already has a
- * summary (a backfill over `legacy` or `all` articles, or an article enriched by the old
- * Generate button), as the live path's failure branch and startup recovery do; `none`
- * otherwise.
+ * The columns an article released by the batch path (a failed batch, a failed request) is
+ * set to, evaluated in one `UPDATE` against the old row:
+ * - with a non-blank summary (a backfill over `legacy` or `all`, or an article enriched by
+ *   the old Generate button): `done`, attempts unchanged, as the live path's failure branch
+ *   and startup recovery do;
+ * - otherwise, one more attempt and, under `ENRICH_MAX_ATTEMPTS`, the A1 overflow (`batched`
+ *   with a NULL batch id), which the next tick's batch submit takes whatever the article's
+ *   source policy and age; at the cap, `failed` (an exhausted failure).
+ * Apply it only to rows still `batchedIn` the batch.
  */
-const RELEASED_STATUS_SQL = sql`case when ${articles.aiSummary} is not null and trim(${articles.aiSummary}) != '' then 'done' else 'none' end`;
+const LAST_ATTEMPT_SQL = sql`${articles.enrichAttempts} + 1 >= ${ENRICH_MAX_ATTEMPTS}`;
+const RELEASE_FOR_RETRY = {
+  enrichStatus: sql`case when ${HAS_SUMMARY_SQL} then 'done' when ${LAST_ATTEMPT_SQL} then 'failed' else 'batched' end`,
+  enrichAttempts: sql`case when ${HAS_SUMMARY_SQL} then ${articles.enrichAttempts} else ${articles.enrichAttempts} + 1 end`,
+  enrichBatchId: sql`case when ${HAS_SUMMARY_SQL} or ${LAST_ATTEMPT_SQL} then ${articles.enrichBatchId} else null end`,
+};
 
 /** An article may be (re)stamped `batched` only while nothing else is enriching it. */
 const SUBMITTABLE_SQL = and(
@@ -402,18 +414,14 @@ export async function submitDueBatch(): Promise<number> {
   return (await submitBatch(ids, { where })).submitted;
 }
 
-/** Marks a batch `failed` and releases its waiting articles (`RELEASED_STATUS_SQL`, attempts unchanged). */
+/** Marks a batch `failed` and releases its waiting articles (`RELEASE_FOR_RETRY`). */
 function failBatch(batch: AiBatch, reason: string): void {
   const reset = db.transaction((tx) => {
     tx.update(aiBatches)
       .set({ status: 'failed', error: reason, endedAt: batch.endedAt ?? sql`(datetime('now'))` })
       .where(eq(aiBatches.id, batch.id))
       .run();
-    return tx
-      .update(articles)
-      .set({ enrichStatus: RELEASED_STATUS_SQL })
-      .where(batchedIn(batch.id))
-      .run().changes;
+    return tx.update(articles).set(RELEASE_FOR_RETRY).where(batchedIn(batch.id)).run().changes;
   });
   logger.warn(
     {
@@ -470,17 +478,14 @@ interface ApplyContext {
 }
 
 /**
- * Releases an article whose request failed, if it still waits for this batch: back to `none`
- * with one more attempt, or to `done` with its attempts unchanged when it already has a
- * summary (`RELEASED_STATUS_SQL`).
+ * Releases an article whose request failed, if it still waits for this batch
+ * (`RELEASE_FOR_RETRY`): to the overflow with one more attempt, `failed` at the attempt cap,
+ * or `done` with its attempts unchanged when it already has a summary.
  */
 function bounceArticle(ctx: ApplyContext, id: number, reason: string, err?: unknown): void {
   const changes = db
     .update(articles)
-    .set({
-      enrichStatus: RELEASED_STATUS_SQL,
-      enrichAttempts: sql`case when ${RELEASED_STATUS_SQL} = 'done' then ${articles.enrichAttempts} else ${articles.enrichAttempts} + 1 end`,
-    })
+    .set(RELEASE_FOR_RETRY)
     .where(and(eq(articles.id, id), batchedIn(ctx.batch.id)))
     .run().changes;
   if (changes === 0) {
@@ -499,7 +504,7 @@ function bounceArticle(ctx: ApplyContext, id: number, reason: string, err?: unkn
  * the article (it was paid for), then written only if the article is still `batched` with this
  * batch id; otherwise it is logged as `enrich_batch_result_stale` (enriched live in the
  * meantime, resubmitted, or deleted). Errored, expired and canceled requests, and succeeded
- * ones without a valid payload, send the article back to `none` with one more attempt.
+ * ones without a valid payload, release the article (`bounceArticle`).
  */
 function applyResult(ctx: ApplyContext, item: BatchResult): void {
   const match = CUSTOM_ID_PATTERN.exec(item.custom_id);
