@@ -72,7 +72,11 @@ const BATCH_CREATE_TIMEOUT_MS = 120_000;
 /** Anthropic keeps batch results this long; an unprocessed batch past it is failed. */
 export const BATCH_RESULTS_RETENTION_DAYS = 29;
 
-const CUSTOM_ID_PATTERN = /^article-(\d+)$/;
+/**
+ * A request's `custom_id`: `article-{id}`, with `-t` when its content was truncated, so the
+ * flag is written with the result it describes. An id without the suffix is not truncated.
+ */
+const CUSTOM_ID_PATTERN = /^article-(\d+)(-t)?$/;
 
 /**
  * The content an enrichment request carries, selected in SQL as `selectEnrichContent` does
@@ -177,10 +181,12 @@ export interface SubmitBatchOptions {
 
 /**
  * Submits one Message Batch for `ids`: one request per article with `custom_id`
- * `article-{id}`, the article's own model (resolved per source type) and the same prompt and
- * tool as a live call. The `ai_batches` row and the articles' `batched` status, batch id and
- * truncation flag are written in one transaction once the API has accepted the batch; a
- * create failure leaves every article as it was. An article with no content is marked
+ * `article-{id}` (`article-{id}-t` when its content is truncated), the article's own model
+ * (resolved per source type) and the same prompt and tool as a live call. The `ai_batches`
+ * row and the articles' `batched` status and batch id are written in one transaction once the
+ * API has accepted the batch; a create failure leaves every article as it was. The truncation
+ * flag is left alone until a succeeded result lands (`applyResult`), so the summary an
+ * article keeps meanwhile keeps its own flag. An article with no content is marked
  * `failed` with the attempt cap and left out. The rows are re-read when the batch is built:
  * an article a live run or another batch has taken since `ids` was selected, or that no
  * longer matches `options.where`, is not sent. The same check runs again when the articles
@@ -233,8 +239,7 @@ async function submitBatchNow(
   const vocabulary = getArticleTagVocabulary(ids);
   const modelOf = enrichModelResolver();
   const requests: BatchRequest[] = [];
-  const truncated: number[] = [];
-  const kept: number[] = [];
+  const requested: number[] = [];
   const empty: number[] = [];
   for (const row of rows) {
     if (row.content === null) {
@@ -249,8 +254,11 @@ async function submitBatchNow(
       content: row.content,
       maxInputTokens,
     });
-    requests.push({ custom_id: `article-${row.id}`, params: prepared.params });
-    (prepared.truncated ? truncated : kept).push(row.id);
+    requests.push({
+      custom_id: `article-${row.id}${prepared.truncated ? '-t' : ''}`,
+      params: prepared.params,
+    });
+    requested.push(row.id);
   }
 
   if (empty.length > 0) {
@@ -294,35 +302,27 @@ async function submitBatchNow(
       })
       .returning({ id: aiBatches.id })
       .get()!;
-    let stamped = 0;
-    for (const [list, enrichTruncated] of [
-      [kept, false],
-      [truncated, true],
-    ] as const) {
-      if (list.length === 0) continue;
-      // The create call was awaited: an article a live run took or finished in the
-      // meantime, or that no longer matches `options.where`, is left alone, and its batch
-      // result will count as stale. An article enriched after the rows were read (a live
-      // run finished it during the create, even a `done` one a backfill over `all` keeps
-      // in scope) keeps that result; a same-second tie counts as moved, the safe side.
-      stamped += tx
-        .update(articles)
-        .set({
-          enrichStatus: 'batched',
-          enrichBatchId: id,
-          enrichTruncated,
-          ...(options.manual && { enrichAttempts: 0 }),
-        })
-        .where(
-          and(
-            inArray(articles.id, list),
-            SUBMITTABLE_SQL,
-            options.where,
-            or(isNull(articles.enrichedAt), lt(articles.enrichedAt, readAt)),
-          ),
-        )
-        .run().changes;
-    }
+    // The create call was awaited: an article a live run took or finished in the meantime,
+    // or that no longer matches `options.where`, is left alone, and its batch result will
+    // count as stale. An article enriched after the rows were read (a live run finished it
+    // during the create, even a `done` one a backfill over `all` keeps in scope) keeps that
+    // result; a same-second tie counts as moved, the safe side.
+    const stamped = tx
+      .update(articles)
+      .set({
+        enrichStatus: 'batched',
+        enrichBatchId: id,
+        ...(options.manual && { enrichAttempts: 0 }),
+      })
+      .where(
+        and(
+          inArray(articles.id, requested),
+          SUBMITTABLE_SQL,
+          options.where,
+          or(isNull(articles.enrichedAt), lt(articles.enrichedAt, readAt)),
+        ),
+      )
+      .run().changes;
     return { id, moved: requests.length - stamped };
   });
   if (created.moved > 0) {
@@ -502,9 +502,10 @@ function bounceArticle(ctx: ApplyContext, id: number, reason: string, err?: unkn
 /**
  * Applies one result line. A succeeded request is recorded in `ai_usage` whatever happens to
  * the article (it was paid for), then written only if the article is still `batched` with this
- * batch id; otherwise it is logged as `enrich_batch_result_stale` (enriched live in the
- * meantime, resubmitted, or deleted). Errored, expired and canceled requests, and succeeded
- * ones without a valid payload, release the article (`bounceArticle`).
+ * batch id, together with the truncation flag its `custom_id` carries; otherwise it is logged
+ * as `enrich_batch_result_stale` (enriched live in the meantime, resubmitted, or deleted).
+ * Errored, expired and canceled requests, and succeeded ones without a valid payload, release
+ * the article (`bounceArticle`).
  */
 function applyResult(ctx: ApplyContext, item: BatchResult): void {
   const match = CUSTOM_ID_PATTERN.exec(item.custom_id);
@@ -553,6 +554,7 @@ function applyResult(ctx: ApplyContext, item: BatchResult): void {
     .update(articles)
     .set({
       ...columns,
+      enrichTruncated: match[2] !== undefined,
       enrichStatus: 'done',
       enrichedAt: sql`(datetime('now'))`,
       enrichAttempts: 0,

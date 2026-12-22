@@ -163,7 +163,7 @@ describe('enrichment batch path', () => {
       }
     });
 
-    it('records truncation at submit time and tells the model the coverage', async () => {
+    it('carries truncation in the custom_id, not the article, and tells the model the coverage', async () => {
       setSetting('enrich_max_input_tokens', '10000', { encrypted: false });
       clearSettingsCache();
       const long = seed({ contentMarkdown: 'word '.repeat(12_000) }).id;
@@ -171,9 +171,13 @@ describe('enrichment batch path', () => {
 
       await submitBatch([long, short]);
 
-      expect(row(long).enrichTruncated).toBe(true);
-      expect(row(short).enrichTruncated).toBe(false);
-      const longRequest = api.state.created[0]!.find((r) => r.custom_id === `article-${long}`)!;
+      expect(api.state.created[0]!.map((r) => r.custom_id).sort()).toEqual(
+        [`article-${long}-t`, `article-${short}`].sort(),
+      );
+      // Written only with a succeeded result, next to the summary it describes.
+      expect(row(long)).toMatchObject({ enrichStatus: 'batched', enrichTruncated: false });
+      expect(row(short)).toMatchObject({ enrichStatus: 'batched', enrichTruncated: false });
+      const longRequest = api.state.created[0]!.find((r) => r.custom_id === `article-${long}-t`)!;
       const message = (longRequest.params.messages as Array<{ content: string }>)[0]!.content;
       expect(message).toMatch(/Coverage: first ~\d+% of the document \(truncated\)/);
     });
@@ -985,6 +989,169 @@ describe('enrichment batch path', () => {
         expect.objectContaining({ event: 'enrich_batch_processed', failed: 0, stale: 2 }),
         expect.any(String),
       );
+    });
+  });
+
+  describe('truncation flag', () => {
+    /** An over-budget article: its request is truncated under `enrich_max_input_tokens`. */
+    function seedLong(values: Partial<Parameters<typeof insertTestArticle>[1]> = {}) {
+      setSetting('enrich_max_input_tokens', '10000', { encrypted: false });
+      clearSettingsCache();
+      return seed({ contentMarkdown: 'word '.repeat(12_000), ...values }).id;
+    }
+    /** A `done` legacy article with a summary that covers the whole document. */
+    const LEGACY = {
+      enrichStatus: 'done',
+      aiSummary: '**legacy**',
+      enrichedAt: null,
+      enrichTruncated: false,
+    } as const;
+    const truncatedId = (result: ReturnType<typeof succeededResult>, id: number) => ({
+      ...result,
+      custom_id: `article-${id}-t`,
+    });
+
+    it('a legacy backfill of an over-budget article keeps its flag while batched', async () => {
+      const id = seedLong(LEGACY);
+
+      await submitBatch([id], { manual: true });
+
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${id}-t`]);
+      expect(row(id)).toMatchObject({
+        enrichStatus: 'batched',
+        enrichBatchId: 1,
+        aiSummary: '**legacy**',
+        enrichTruncated: false,
+      });
+    });
+
+    it('a failed request releases an over-budget legacy article to done with its old summary and flag', async () => {
+      const errored = seedLong(LEGACY);
+      const expired = seedLong(LEGACY);
+      await submitBatch([errored, expired], { manual: true });
+      endBatch(api.state, 'msgbatch_test_1', [
+        truncatedId(failedResult(errored, 'errored'), errored),
+        truncatedId(failedResult(expired, 'expired'), expired),
+      ]);
+
+      await pollBatches();
+
+      for (const id of [errored, expired]) {
+        expect(row(id)).toMatchObject({
+          enrichStatus: 'done',
+          aiSummary: '**legacy**',
+          enrichTruncated: false,
+        });
+      }
+    });
+
+    it('a failed batch releases an over-budget legacy article to done with its old summary and flag', async () => {
+      const id = seedLong(LEGACY);
+      await submitBatch([id], { manual: true });
+      dbMock.mock
+        .db!.update(aiBatches)
+        .set({ status: 'ended', submittedAt: daysAgo(30), endedAt: daysAgo(30) })
+        .run();
+
+      await pollBatches();
+
+      expect(batchRows()[0]).toMatchObject({ status: 'failed' });
+      expect(row(id)).toMatchObject({
+        enrichStatus: 'done',
+        aiSummary: '**legacy**',
+        enrichTruncated: false,
+      });
+    });
+
+    it('a truncated summary keeps its flag until a whole-document result lands, which clears it', async () => {
+      const id = seed({ ...LEGACY, enrichTruncated: true }).id;
+
+      await submitBatch([id], { manual: true });
+
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${id}`]);
+      expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichTruncated: true });
+
+      endBatch(api.state, 'msgbatch_test_1', [succeededResult(id)]);
+      await pollBatches();
+
+      expect(row(id)).toMatchObject({ enrichStatus: 'done', enrichTruncated: false });
+      expect(row(id).aiSummary).toMatch(/^\*\*Unit tests catch regressions cheaply/);
+    });
+
+    it('a succeeded result for an article-{id}-t request writes the flag', async () => {
+      const id = seedLong();
+      await submitBatch([id]);
+      endBatch(api.state, 'msgbatch_test_1', [truncatedId(succeededResult(id), id)]);
+
+      await pollBatches();
+
+      expect(row(id)).toMatchObject({ enrichStatus: 'done', enrichTruncated: true });
+    });
+
+    it('applies a result with the old article-{id} custom_id and counts foo-1 unknown', async () => {
+      const info = vi.spyOn(logger, 'info');
+      const id = seed({ enrichTruncated: true }).id;
+      await submitBatch([id]);
+      endBatch(api.state, 'msgbatch_test_1', [
+        succeededResult(id),
+        { custom_id: 'foo-1', result: { type: 'expired' } },
+        { custom_id: `article-${id}-x`, result: { type: 'expired' } },
+      ]);
+
+      await pollBatches();
+
+      expect(row(id)).toMatchObject({ enrichStatus: 'done', enrichTruncated: false });
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_processed', done: 1, unknown: 2 }),
+        expect.any(String),
+      );
+    });
+
+    it('a stale succeeded result writes nothing, the flag included', async () => {
+      const id = seedLong();
+      await submitBatch([id]);
+      dbMock.mock.db!.update(articles).set({ enrichBatchId: 2 }).where(eq(articles.id, id)).run();
+      endBatch(api.state, 'msgbatch_test_1', [truncatedId(succeededResult(id), id)]);
+
+      await pollBatches();
+
+      expect(row(id)).toMatchObject({
+        enrichStatus: 'batched',
+        enrichBatchId: 2,
+        aiSummary: null,
+        enrichTruncated: false,
+      });
+    });
+
+    it('does not stamp an article a live run took during the create, whatever its truncation', async () => {
+      const long = seedLong();
+      const short = seed().id;
+      server.use(
+        http.post(BATCHES_URL, async ({ request }) => {
+          dbMock.mock
+            .db!.update(articles)
+            .set({ enrichStatus: 'running' })
+            .where(eq(articles.id, long))
+            .run();
+          const body = (await request.json()) as { requests: unknown[] };
+          return HttpResponse.json(
+            batchObject({
+              request_counts: {
+                processing: body.requests.length,
+                succeeded: 0,
+                errored: 0,
+                canceled: 0,
+                expired: 0,
+              },
+            }),
+          );
+        }),
+      );
+
+      await submitBatch([long, short]);
+
+      expect(row(long)).toMatchObject({ enrichStatus: 'running', enrichBatchId: null });
+      expect(row(short)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
     });
   });
 });
