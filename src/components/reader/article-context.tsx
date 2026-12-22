@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react';
 import { requestArticleEnrichment } from '@/lib/article-api';
+import { hasSummary } from '@/lib/enrichment-core';
 import type { Article, EnrichRequest, EnrichStatus } from '@/types';
 
 interface ArticleContextValue {
@@ -44,7 +45,7 @@ function enrichesOnOpen(article: Article): boolean {
     article.status !== 'pending_review' &&
     // A backfill re-stamps summarized articles `batched`: their summary stands until the
     // batch result lands, so opening one must not pay for a second, live run.
-    !article.aiSummary?.trim()
+    !hasSummary(article.aiSummary)
   );
 }
 

@@ -39,6 +39,16 @@ export const ENRICH_MAX_TOKENS = 4096;
 export const ENRICH_MAX_ATTEMPTS = 3;
 
 /**
+ * Whether an article has a summary: a non-blank `ai_summary`, a result to keep. Mirrors
+ * `hasSummarySql()` in `enrichment.ts`; the two must change together.
+ * @param text - The article's `ai_summary`
+ * @returns True when `text` has a non-whitespace character
+ */
+export function hasSummary(text: string | null | undefined): boolean {
+  return !!text?.trim();
+}
+
+/**
  * The background paths (the auto sweep, the scheduler's batch submit) only look this far
  * back, so a newly added key or a source switched to a background mode doesn't enrich the
  * whole history. The backfill reaches older articles.

@@ -120,6 +120,16 @@ describe('enrichment scheduler', () => {
       expect(row(queuedRetry)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 2 });
     });
 
+    it('treats a summary of only tabs, newlines and spaces as no summary, as JS trim() does', () => {
+      const newline = seed({ enrichStatus: 'running', aiSummary: '\n' }).id;
+      const mixed = seed({ enrichStatus: 'running', aiSummary: '\t\n \r' }).id;
+
+      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 2, failed: 0 });
+
+      expect(row(newline)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(row(mixed)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+    });
+
     it('counts an attempt for an interrupted running row: none under the cap, and the sweep still takes it', () => {
       const id = seed({ enrichStatus: 'running' }).id;
 

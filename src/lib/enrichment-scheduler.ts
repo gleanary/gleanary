@@ -6,11 +6,13 @@ import { getConfig } from '@/lib/settings';
 import { logger } from '@/lib/logger';
 import { cronLogger } from '@/lib/cron-logger';
 import { globalSingleton } from '@/lib/global-state';
-import { ENRICH_MAX_ATTEMPTS, sourceTypesWithMode } from '@/lib/enrichment-core';
+import { sourceTypesWithMode } from '@/lib/enrichment-core';
 import {
   enqueueForEnrichment,
   enrichCandidateWhere,
+  hasSummarySql,
   isEnrichBackgroundDisabled,
+  lastAttemptSql,
   savedInEnrichWindow,
 } from '@/lib/enrichment';
 import { pollBatches, submitDueBatch } from '@/lib/enrichment-batch';
@@ -44,12 +46,7 @@ export function recoverEnrichmentState(): { done: number; reset: number; failed:
   const done = db
     .update(articles)
     .set({ enrichStatus: 'done' })
-    .where(
-      and(
-        inArray(articles.enrichStatus, ['queued', 'running']),
-        sql`${articles.aiSummary} IS NOT NULL AND trim(${articles.aiSummary}) != ''`,
-      ),
-    )
+    .where(and(inArray(articles.enrichStatus, ['queued', 'running']), hasSummarySql()))
     .run().changes;
   const queued = db
     .update(articles)
@@ -61,7 +58,7 @@ export function recoverEnrichmentState(): { done: number; reset: number; failed:
     .update(articles)
     .set({
       enrichAttempts: sql`${articles.enrichAttempts} + 1`,
-      enrichStatus: sql`CASE WHEN ${articles.enrichAttempts} + 1 >= ${ENRICH_MAX_ATTEMPTS} THEN 'failed' ELSE 'none' END`,
+      enrichStatus: sql`CASE WHEN ${lastAttemptSql()} THEN 'failed' ELSE 'none' END`,
     })
     .where(eq(articles.enrichStatus, 'running'))
     .returning({ enrichStatus: articles.enrichStatus })

@@ -44,6 +44,8 @@ import {
   enrichCandidateWhere,
   enrichModelResolver,
   enrichmentColumns,
+  hasSummarySql,
+  lastAttemptSql,
   savedInEnrichWindow,
 } from '@/lib/enrichment';
 import { globalSingleton } from '@/lib/global-state';
@@ -101,8 +103,6 @@ export interface SubmitBatchResult {
   skipped: number;
 }
 
-const HAS_SUMMARY_SQL = sql`${articles.aiSummary} is not null and trim(${articles.aiSummary}) != ''`;
-
 /**
  * The columns an article released by the batch path (a failed batch, a failed request, no
  * result line in an ended batch) is set to, evaluated in one `UPDATE` against the old row:
@@ -114,11 +114,10 @@ const HAS_SUMMARY_SQL = sql`${articles.aiSummary} is not null and trim(${article
  *   source policy and age; at the cap, `failed` (an exhausted failure).
  * Apply it only to rows still `batchedIn` the batch.
  */
-const LAST_ATTEMPT_SQL = sql`${articles.enrichAttempts} + 1 >= ${ENRICH_MAX_ATTEMPTS}`;
 const RELEASE_FOR_RETRY = {
-  enrichStatus: sql`case when ${HAS_SUMMARY_SQL} then 'done' when ${LAST_ATTEMPT_SQL} then 'failed' else 'batched' end`,
-  enrichAttempts: sql`case when ${HAS_SUMMARY_SQL} then ${articles.enrichAttempts} else ${articles.enrichAttempts} + 1 end`,
-  enrichBatchId: sql`case when ${HAS_SUMMARY_SQL} or ${LAST_ATTEMPT_SQL} then ${articles.enrichBatchId} else null end`,
+  enrichStatus: sql`case when ${hasSummarySql()} then 'done' when ${lastAttemptSql()} then 'failed' else 'batched' end`,
+  enrichAttempts: sql`case when ${hasSummarySql()} then ${articles.enrichAttempts} else ${articles.enrichAttempts} + 1 end`,
+  enrichBatchId: sql`case when ${hasSummarySql()} or ${lastAttemptSql()} then ${articles.enrichBatchId} else null end`,
 };
 
 /** An article may be (re)stamped `batched` only while nothing else is enriching it. */

@@ -16,6 +16,7 @@ import {
   filterEnrichTags,
   formatIndexText,
   formatSummaryMarkdown,
+  hasSummary,
   prepareEnrichRequest,
   resolveEnrichMode,
   resolveEnrichModel,
@@ -78,6 +79,26 @@ function updateEnrichByIds(
  */
 export function savedInEnrichWindow(): SQL {
   return sql`${articles.savedAt} >= datetime('now', ${`-${ENRICH_WINDOW_DAYS} days`})`;
+}
+
+/**
+ * `WHERE` on `articles`: the article has a summary (a non-blank `ai_summary`). Blank means only
+ * spaces, tabs, LF and CR, so it agrees with JS `trim()` on those (JS also strips NBSP, `\v`,
+ * `\f`: accepted). Mirrors `hasSummary()` in `enrichment-core.ts`; the two must change together.
+ * @returns The predicate
+ */
+export function hasSummarySql(): SQL {
+  return sql`${articles.aiSummary} is not null and trim(${articles.aiSummary}, char(32, 9, 10, 13)) != ''`;
+}
+
+/**
+ * True when the attempt about to be counted is the last one allowed under
+ * `ENRICH_MAX_ATTEMPTS`. Reads `enrich_attempts` before the + 1, so in an `UPDATE` that also
+ * increments it, SET must evaluate it against the old row.
+ * @returns The predicate
+ */
+export function lastAttemptSql(): SQL {
+  return sql`${articles.enrichAttempts} + 1 >= ${ENRICH_MAX_ATTEMPTS}`;
 }
 
 /**
@@ -227,8 +248,8 @@ function prepareRun(
   if (article.enrichStatus === 'done' && !options.force) {
     return { cached: { article: toView(article), cached: true } };
   }
-  // As RELEASED_STATUS_SQL (batch) and the startup recovery: a summary is a result to keep
-  const wasDone = article.enrichStatus === 'done' || !!article.aiSummary?.trim();
+  // As the batch release and the startup recovery: a summary is a result to keep
+  const wasDone = article.enrichStatus === 'done' || hasSummary(article.aiSummary);
 
   requireAnthropicApiKey();
 

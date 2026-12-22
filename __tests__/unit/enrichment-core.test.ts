@@ -17,6 +17,7 @@ import {
   filterEnrichTags,
   formatIndexText,
   formatSummaryMarkdown,
+  hasSummary,
   prepareEnrichRequest,
   selectEnrichContent,
   truncateToBudget,
@@ -124,6 +125,19 @@ describe('formatSummaryMarkdown', () => {
     expect(html).toContain('~~not struck~~');
     expect((html.match(/<ul>/g) ?? []).length).toBe(1);
     expect(html.match(/<li>/g)).toHaveLength(8);
+  });
+});
+
+describe('hasSummary', () => {
+  it('is true for a summary with a non-whitespace character', () => {
+    expect(hasSummary('**Kept**')).toBe(true);
+    expect(hasSummary('\n x \n')).toBe(true);
+  });
+
+  it('is false for null, undefined, empty and whitespace-only summaries', () => {
+    for (const blank of [null, undefined, '', '   ', '\n', '\t\n \r']) {
+      expect(hasSummary(blank)).toBe(false);
+    }
   });
 });
 

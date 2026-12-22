@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **One definition of "has a summary" and "last attempt"** (article enrichment): the batch release, startup recovery, the live run and the reader's on-open trigger share `hasSummary()` / `hasSummarySql()` and `lastAttemptSql()` instead of four and two copies; the SQL check now treats a summary of only spaces, tabs, newlines or carriage returns as no summary, as the JS check already did.
 - **Server applies kernel and libc updates** (infra): cloud-init now configures unattended-upgrades to reboot at 04:00 when an update needs it, and reboots once at the end of first boot if `package_upgrade` installed a new kernel. Existing servers apply the setting by hand (architecture.md §8.7).
 
 - **Auto-tag follow-ups** (#131): migration `0023_drop_auto_tag_leftovers` deletes the unlinked highlight tags that the old `POST /api/ai/tag` created from article tag suggestions; the auto-tag vocabulary is now one SQLite `json_each` aggregate (`getArticleTagVocabulary` in `src/lib/db-helpers.ts`) that skips malformed `ai_tags` without logging; Generate state moved to its own `useArticleGenerate()` context so a pending request no longer re-renders every `useArticle()` consumer.

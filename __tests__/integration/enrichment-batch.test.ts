@@ -944,6 +944,23 @@ describe('enrichment batch path', () => {
       });
     });
 
+    it('a failed batch or request treats a summary of only tabs, newlines and spaces as no summary: overflow with one more attempt', async () => {
+      const failedBatch = insertBatch('ended', 30);
+      const inFailedBatch = seed({
+        enrichStatus: 'batched',
+        enrichBatchId: failedBatch,
+        aiSummary: '\n',
+      }).id;
+      const errored = seed({ aiSummary: '\t\n \r' }).id;
+      await submitBatch([errored]);
+      endBatch(api.state, 'msgbatch_test_1', [failedResult(errored, 'errored')]);
+
+      await pollBatches();
+
+      expect(row(inFailedBatch)).toMatchObject({ ...OVERFLOW, enrichAttempts: 1 });
+      expect(row(errored)).toMatchObject({ ...OVERFLOW, enrichAttempts: 1 });
+    });
+
     it('a stuck batch still processing releases its articles to the overflow', async () => {
       const batchId = insertBatch('in_progress', 3);
       api.state.batches.set(

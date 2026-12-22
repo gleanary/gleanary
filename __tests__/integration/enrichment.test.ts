@@ -201,6 +201,22 @@ describe('enrichArticle', () => {
     expect(row(article.id)).toMatchObject({ enrichStatus: 'done', enrichAttempts: 0 });
   });
 
+  it('treats a summary of only tabs, newlines and spaces as no summary: no content marks it failed', async () => {
+    const newline = seed({ contentMarkdown: '', contentText: '', aiSummary: '\n' });
+    const mixed = seed({
+      contentMarkdown: '',
+      contentText: '',
+      enrichStatus: 'batched',
+      aiSummary: '\t\n \r',
+    });
+    for (const article of [newline, mixed]) {
+      await expect(enrichArticle(article.id, { manual: true })).rejects.toBeInstanceOf(
+        ValidationError,
+      );
+      expect(row(article.id)).toMatchObject({ enrichStatus: 'failed', enrichAttempts: 3 });
+    }
+  });
+
   describe('failures after the call starts', () => {
     const doneValues = {
       enrichStatus: 'done' as const,
