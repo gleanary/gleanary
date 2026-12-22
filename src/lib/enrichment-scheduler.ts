@@ -1,12 +1,12 @@
 import cron from 'node-cron';
-import { and, desc, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { articles } from '@/db/schema';
 import { getConfig } from '@/lib/settings';
 import { logger } from '@/lib/logger';
 import { cronLogger } from '@/lib/cron-logger';
 import { globalSingleton } from '@/lib/global-state';
-import { sourceTypesWithMode } from '@/lib/enrichment-core';
+import { ENRICH_MAX_ATTEMPTS, sourceTypesWithMode } from '@/lib/enrichment-core';
 import {
   enqueueForEnrichment,
   enrichCandidateWhere,
@@ -33,27 +33,48 @@ function schedulerState(): SchedulerState {
 /**
  * Startup recovery (§2.5): the in-process queue is lost on restart, so `queued` and `running`
  * rows go to `done` when the article has a non-blank `ai_summary` (a Regenerate that crashed
- * mid-call keeps its summary), otherwise to `none`. `batched` rows are left alone. Runs once
- * at init, before the cron starts.
- * @returns How many rows went to `done` and how many to `none`
+ * mid-call keeps its summary), attempts unchanged. Without a summary, a `queued` row goes to
+ * `none`, attempts unchanged (it never started a call), and a `running` row counts one attempt:
+ * `failed` at `ENRICH_MAX_ATTEMPTS`, otherwise `none`, so an article whose call crashes the
+ * process is not re-queued forever. `batched` rows are left alone. Runs once at init, before
+ * the cron starts.
+ * @returns How many rows went to `done`, how many to `none` and how many to `failed`
  */
-export function recoverEnrichmentState(): { done: number; reset: number } {
-  const interrupted = inArray(articles.enrichStatus, ['queued', 'running']);
+export function recoverEnrichmentState(): { done: number; reset: number; failed: number } {
   const done = db
     .update(articles)
     .set({ enrichStatus: 'done' })
     .where(
       and(
-        interrupted,
+        inArray(articles.enrichStatus, ['queued', 'running']),
         sql`${articles.aiSummary} IS NOT NULL AND trim(${articles.aiSummary}) != ''`,
       ),
     )
     .run().changes;
-  const reset = db.update(articles).set({ enrichStatus: 'none' }).where(interrupted).run().changes;
-  if (done + reset > 0) {
-    logger.info({ event: 'enrich_recovery', done, reset }, 'Interrupted enrichments recovered');
+  const queued = db
+    .update(articles)
+    .set({ enrichStatus: 'none' })
+    .where(eq(articles.enrichStatus, 'queued'))
+    .run().changes;
+  // SET is evaluated against the old row, so the CASE sees the attempts before the + 1.
+  const running = db
+    .update(articles)
+    .set({
+      enrichAttempts: sql`${articles.enrichAttempts} + 1`,
+      enrichStatus: sql`CASE WHEN ${articles.enrichAttempts} + 1 >= ${ENRICH_MAX_ATTEMPTS} THEN 'failed' ELSE 'none' END`,
+    })
+    .where(eq(articles.enrichStatus, 'running'))
+    .returning({ enrichStatus: articles.enrichStatus })
+    .all();
+  const failed = running.filter((row) => row.enrichStatus === 'failed').length;
+  const reset = queued + running.length - failed;
+  if (done + reset + failed > 0) {
+    logger.info(
+      { event: 'enrich_recovery', done, reset, failed },
+      'Interrupted enrichments recovered',
+    );
   }
-  return { done, reset };
+  return { done, reset, failed };
 }
 
 /**

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
 
 const dbMock = await vi.hoisted(async () => (await import('./setup')).createDbMock());
 vi.mock('@/db', () => dbMock.mock);
@@ -27,14 +28,19 @@ const { mockSubmitDue, mockPoll } = vi.hoisted(() => ({
   mockSubmitDue: vi.fn(),
   mockPoll: vi.fn(),
 }));
-vi.mock('@/lib/enrichment-batch', () => ({
+vi.mock('@/lib/enrichment-batch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/enrichment-batch')>()),
   submitDueBatch: mockSubmitDue,
   pollBatches: mockPoll,
 }));
 
 import { getTestArticle, insertTestArticle, insertTestSource } from './setup';
+import { articles } from '@/db/schema';
 import { clearSettingsCache, setSetting } from '@/lib/settings';
 import { logger } from '@/lib/logger';
+import { ENRICH_MAX_ATTEMPTS } from '@/lib/enrichment-core';
+import { GET as enrichStatus } from '@/app/api/ai/enrich/status/route';
+import type { EnrichStatusResponse } from '@/types';
 import {
   ENRICH_SWEEP_LIMIT,
   initEnrichmentScheduler,
@@ -86,18 +92,74 @@ describe('enrichment scheduler', () => {
   });
 
   describe('recoverEnrichmentState', () => {
-    it('resets queued and running rows to done when they have a summary, otherwise to none', () => {
-      const queuedWithSummary = seed({ enrichStatus: 'queued', aiSummary: '**Kept**' }).id;
-      const runningWithSummary = seed({ enrichStatus: 'running', aiSummary: '**Kept**' }).id;
+    it('sends queued and running rows with a summary to done, attempts unchanged', () => {
+      const queuedWithSummary = seed({
+        enrichStatus: 'queued',
+        aiSummary: '**Kept**',
+        enrichAttempts: 1,
+      }).id;
+      const runningWithSummary = seed({
+        enrichStatus: 'running',
+        aiSummary: '**Kept**',
+        enrichAttempts: 2,
+      }).id;
+
+      expect(recoverEnrichmentState()).toEqual({ done: 2, reset: 0, failed: 0 });
+
+      expect(row(queuedWithSummary)).toMatchObject({ enrichStatus: 'done', enrichAttempts: 1 });
+      expect(row(runningWithSummary)).toMatchObject({ enrichStatus: 'done', enrichAttempts: 2 });
+    });
+
+    it('sends a queued row without a summary to none, attempts unchanged: it never started a call', () => {
       const queuedBlank = seed({ enrichStatus: 'queued', aiSummary: '   ' }).id;
-      const runningNull = seed({ enrichStatus: 'running', enrichAttempts: 2 }).id;
+      const queuedRetry = seed({ enrichStatus: 'queued', enrichAttempts: 2 }).id;
 
-      expect(recoverEnrichmentState()).toEqual({ done: 2, reset: 2 });
+      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 2, failed: 0 });
 
-      expect(row(queuedWithSummary).enrichStatus).toBe('done');
-      expect(row(runningWithSummary).enrichStatus).toBe('done');
-      expect(row(queuedBlank).enrichStatus).toBe('none');
-      expect(row(runningNull)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 2 });
+      expect(row(queuedBlank)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 0 });
+      expect(row(queuedRetry)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 2 });
+    });
+
+    it('counts an attempt for an interrupted running row: none under the cap, and the sweep still takes it', () => {
+      const id = seed({ enrichStatus: 'running' }).id;
+
+      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 1, failed: 0 });
+
+      expect(row(id)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
+      expect(sweepAutoEnrichment()).toBe(1);
+      expect(enqueuedIds()).toEqual([id]);
+    });
+
+    it('sends an interrupted running row to failed when its attempt reaches the cap', async () => {
+      const id = seed({ enrichStatus: 'running', enrichAttempts: ENRICH_MAX_ATTEMPTS - 1 }).id;
+
+      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 0, failed: 1 });
+
+      expect(row(id)).toMatchObject({
+        enrichStatus: 'failed',
+        enrichAttempts: ENRICH_MAX_ATTEMPTS,
+      });
+      const res = await enrichStatus();
+      expect(((await res.json()) as EnrichStatusResponse).failed).toBe(1);
+    });
+
+    it('an article whose run keeps crashing the process stops being re-queued at the attempt cap', () => {
+      const id = seed().id;
+      for (let crash = 1; crash <= ENRICH_MAX_ATTEMPTS; crash += 1) {
+        dbMock.mock
+          .db!.update(articles)
+          .set({ enrichStatus: 'running' })
+          .where(eq(articles.id, id))
+          .run();
+        recoverEnrichmentState();
+      }
+
+      expect(row(id)).toMatchObject({
+        enrichStatus: 'failed',
+        enrichAttempts: ENRICH_MAX_ATTEMPTS,
+      });
+      expect(sweepAutoEnrichment()).toBe(0);
+      expect(mockEnqueue).not.toHaveBeenCalled();
     });
 
     it('leaves batched, done, failed and none rows alone', () => {
@@ -107,13 +169,13 @@ describe('enrichment scheduler', () => {
       const failed = seed({ enrichStatus: 'failed', enrichAttempts: 1 }).id;
       const none = seed({ aiSummary: '**legacy, never marked**' }).id;
 
-      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 0 });
+      expect(recoverEnrichmentState()).toEqual({ done: 0, reset: 0, failed: 0 });
 
       expect(row(batched)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 3 });
       expect(row(overflow)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: null });
       expect(row(done).enrichStatus).toBe('done');
       expect(row(failed)).toMatchObject({ enrichStatus: 'failed', enrichAttempts: 1 });
-      expect(row(none).enrichStatus).toBe('none');
+      expect(row(none)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 0 });
     });
   });
 
@@ -165,7 +227,7 @@ describe('enrichment scheduler', () => {
       const stale = seed({ enrichStatus: 'running' }).id;
       await initEnrichmentScheduler();
 
-      expect(row(stale).enrichStatus).toBe('none');
+      expect(row(stale)).toMatchObject({ enrichStatus: 'none', enrichAttempts: 1 });
       expect(mockSchedule).toHaveBeenCalledTimes(1);
       expect(mockSchedule.mock.calls[0]![0]).toBe('*/5 * * * *');
       expect(mockSchedule.mock.calls[0]![2]).toMatchObject({ noOverlap: true });

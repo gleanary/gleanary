@@ -70,7 +70,7 @@ The A2 edge is what the reader triggers on its own. The manual edge is Generate,
 A failed **live** call leaves the article `failed`; the auto sweep picks it up again (`enrich_status IN ('none','failed')`, attempts < 3). A failed **batch** request, or a failed batch, puts the article back in the A1 overflow (`batched` with a NULL batch id, one more attempt) so the next batch tick resubmits it whatever its source policy and age; on the third attempt it becomes `failed` (see "Release" below).
 
 - **`none`**: not enriched. This is the state of new `lazy` and `batch` articles, and of `auto` articles before the hook runs.
-- **`queued`**: in the in-process queue (auto mode). The in-process queue is lost on restart, so the scheduler's startup recovery (§2.5) resets `queued` and `running` rows: to `done` when the article has a non-blank `ai_summary`, otherwise to `none`.
+- **`queued`**: in the in-process queue (auto mode). The in-process queue is lost on restart, so the scheduler's startup recovery (§2.5) resets `queued` and `running` rows: to `done` when the article has a non-blank `ai_summary`, otherwise a `queued` row to `none` and a `running` row to `none` with one more attempt (`failed` at 3).
 - **`running`**: a live call is in flight.
 - **`batched`**: part of a submitted Anthropic batch (`enrich_batch_id` is set), or, with `enrich_batch_id = NULL`, an A1 overflow article waiting for the next batch submit (§2.5).
 - **`done`**: summary, tags and index are written.
@@ -301,7 +301,7 @@ Steps, in this order:
 
 **Scheduler.** `src/lib/enrichment-scheduler.ts`, started from `instrumentation.ts` next to the feed and newsletter schedulers. With `ENRICH_BACKGROUND_DISABLED=true` it does not start.
 
-**Recovery** runs once in the scheduler's init, before the cron starts (not on the first tick, which can come 5 minutes after boot, when the hook may already have queued new articles). `queued` and `running` rows go to `done` when the article has a non-blank `ai_summary` (so a Regenerate that crashed mid-call keeps its summary and is not re-enriched), otherwise to `none`. `batched` rows are left alone.
+**Recovery** runs once in the scheduler's init, before the cron starts (not on the first tick, which can come 5 minutes after boot, when the hook may already have queued new articles). `queued` and `running` rows go to `done` when the article has a non-blank `ai_summary` (so a Regenerate that crashed mid-call keeps its summary and is not re-enriched), attempts unchanged. Without a summary, a `queued` row goes to `none`, attempts unchanged (it never started a call), and a `running` row counts one attempt (one `UPDATE` evaluated against the old row): `failed` when that reaches 3, so it counts in the status route's exhausted failures, otherwise `none`. A `running` row means a Claude call was in flight when the process stopped; if that call is what crashed or restarted the process (OOM, a hang killed by the platform), the sweep would otherwise re-queue it forever. `batched` rows are left alone. It logs `enrich_recovery` with the `done`, `reset` and `failed` counts.
 
 Then it uses `node-cron` every 5 minutes with `noOverlap: true`. Each tick runs, in order:
 
@@ -673,7 +673,7 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 7. **Source policy changed while articles wait**: the policy is resolved at each tick, so changing `batch` to `auto` moves waiting articles to the auto sweep (within its 14-day window) or leaves them for lazy enrichment on open. Already submitted batches finish normally.
 8. **Model override names a retired model**: fall back to the default and warn (§2.2).
 9. **Invalid tool payload** (schema mismatch, `max_tokens` stop): the attempt fails and nothing is stored. Three failures stop automatic retries.
-10. **Restart mid-call**: startup recovery resets `running` to `none`, or to `done` when the article already has a summary (§2.5). A call that completed at Anthropic but wasn't written is paid twice. That's accepted.
+10. **Restart mid-call**: startup recovery resets `running` to `done` when the article already has a summary, otherwise counts one attempt: `none`, or `failed` at 3 attempts, so an article whose call crashes the process stops after 3 restarts (§2.5). A call that completed at Anthropic but wasn't written is paid twice. That's accepted.
 11. **Readwise first sync of thousands of documents**: A1 routes them to batch. Readwise summaries already present in `excerpt` are unaffected.
 12. **Very long document under Haiku** (200K window): budget = min(100K, setting), so it's more likely truncated; the truncation note is shown.
 13. **Language set to `fr`, article in English**: the summary is in French, tags in English, and the index in English (original language) with English equivalents.
@@ -742,7 +742,7 @@ The new keys go through the existing `GET /api/settings` and `PATCH /api/setting
 - OCR retry: a PDF whose import OCR failed is `failed` with attempts = 3; a successful `POST /api/ai/clean` on it resets it to `none` / 0 and calls the hook; the same call on a `done` PDF leaves its status unchanged and does not call the hook.
 - A1: 30 ids in one run with auto policy → none enqueued, all `batched` with a NULL batch id, and the sweep does not select them (Session 4); all submitted in the next batch tick (Session 5).
 - Deduplication: two concurrent `POST /enrich` → one Claude call (Session 3, through `inFlight`); a `POST /enrich` for a queued article removes it from the queue and runs it once (Session 4, `enrichNow`).
-- Sweep: respects attempts < 3 and the 14-day window, and does nothing without an API key; recovery (at init, before the cron) resets `queued`/`running` to `none`, or to `done` when the article has a summary, and leaves `batched` alone.
+- Sweep: respects attempts < 3 and the 14-day window, and does nothing without an API key; recovery (at init, before the cron) resets `queued`/`running` to `done` when the article has a summary, otherwise `queued` to `none` and `running` to `none` with one more attempt (`failed` at 3), and leaves `batched` alone.
 - Queue (Session 4): a worker whose `enrichArticle` rejects before step 8 (no API key) leaves the article `none` with attempts unchanged; enqueuing the same id twice runs it once; two module instances (`vi.resetModules()`) share the queue and `inFlight`; `enrichNow` on a `failed` article resets attempts (`manual: true`). Tests await background runs with `drainEnrichQueue()`.
 - Background switch: with `ENRICH_BACKGROUND_DISABLED=true` the hook enqueues nothing, the scheduler does not start and the reader page turns the on-open trigger off, and `POST /enrich` still works.
 - `GET /api/ai/enrich/status` (Session 4): the counts match the DB by status, with A1 overflow counted in `waitingForBatch`.
