@@ -104,8 +104,8 @@ export interface SubmitBatchResult {
 const HAS_SUMMARY_SQL = sql`${articles.aiSummary} is not null and trim(${articles.aiSummary}) != ''`;
 
 /**
- * The columns an article released by the batch path (a failed batch, a failed request) is
- * set to, evaluated in one `UPDATE` against the old row:
+ * The columns an article released by the batch path (a failed batch, a failed request, no
+ * result line in an ended batch) is set to, evaluated in one `UPDATE` against the old row:
  * - with a non-blank summary (a backfill over `legacy` or `all`, or an article enriched by
  *   the old Generate button): `done`, attempts unchanged, as the live path's failure branch
  *   and startup recovery do;
@@ -467,6 +467,8 @@ interface ApplyTally {
   failed: number;
   stale: number;
   unknown: number;
+  /** Articles still waiting for the batch once its results are applied (no result line). */
+  missing: number;
 }
 
 interface ApplyContext {
@@ -580,8 +582,11 @@ function applyResult(ctx: ApplyContext, item: BatchResult): void {
 /**
  * Retrieves one open batch; once Anthropic reports it ended, records the counts, streams the
  * results and applies them in one transaction with the `processed` mark, so a batch is
- * applied whole or not at all. A failure while streaming leaves the row `ended` for the next
- * tick (applying is idempotent through the batch-id guard).
+ * applied whole or not at all. An article still waiting for the batch once its results are
+ * applied (Anthropic returned no line for it) is released in the same transaction
+ * (`RELEASE_FOR_RETRY`) and logged as `enrich_batch_result_missing`. A failure while
+ * streaming leaves the row `ended` for the next tick (applying is idempotent through the
+ * batch-id guard).
  */
 async function processBatch(batch: AiBatch, stuck: boolean): Promise<void> {
   const client = getAnthropicClient();
@@ -632,15 +637,31 @@ async function processBatch(batch: AiBatch, stuck: boolean): Promise<void> {
     batch,
     language: getConfig('enrich_language') || 'en',
     vocabulary: getArticleTagVocabulary(waiting),
-    tally: { done: 0, failed: 0, stale: 0, unknown: 0 },
+    tally: { done: 0, failed: 0, stale: 0, unknown: 0, missing: 0 },
   };
   db.transaction((tx) => {
     for (const item of results) applyResult(ctx, item);
+    ctx.tally.missing = tx
+      .update(articles)
+      .set(RELEASE_FOR_RETRY)
+      .where(batchedIn(batch.id))
+      .run().changes;
     tx.update(aiBatches)
       .set({ status: 'processed', processedAt: sql`(datetime('now'))` })
       .where(eq(aiBatches.id, batch.id))
       .run();
   });
+  if (ctx.tally.missing > 0) {
+    logger.warn(
+      {
+        event: 'enrich_batch_result_missing',
+        batchId: batch.id,
+        anthropicBatchId: batch.anthropicBatchId,
+        count: ctx.tally.missing,
+      },
+      'Batch ended without a result for some articles; released',
+    );
+  }
   logger.info(
     {
       event: 'enrich_batch_processed',

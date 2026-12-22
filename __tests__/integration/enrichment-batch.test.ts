@@ -851,6 +851,11 @@ describe('enrichment batch path', () => {
     }
 
     const sentIn = (n: number) => api.state.created[n]!.map((r) => r.custom_id);
+    /** A result line for none of the batch's articles, so the stream is not empty. */
+    const UNRELATED_RESULT = {
+      custom_id: 'not-an-article',
+      result: { type: 'expired' },
+    } as const;
 
     it('an expired batch sends a never-attempted article outside the 14-day window back to the overflow, and the next tick submits it', async () => {
       setBatchPolicy();
@@ -987,6 +992,92 @@ describe('enrichment batch path', () => {
       });
       expect(info).toHaveBeenCalledWith(
         expect.objectContaining({ event: 'enrich_batch_processed', failed: 0, stale: 2 }),
+        expect.any(String),
+      );
+    });
+
+    it('releases an article with no result line in an ended batch to the overflow with one more attempt, and the next tick submits it', async () => {
+      const warn = vi.spyOn(logger, 'warn');
+      const info = vi.spyOn(logger, 'info');
+      const answered = seed().id;
+      const missing = seed().id;
+      await submitBatch([answered, missing]);
+      endBatch(api.state, 'msgbatch_test_1', [succeededResult(answered)]);
+
+      await pollBatches();
+
+      expect(row(answered)).toMatchObject({ enrichStatus: 'done', enrichBatchId: 1 });
+      expect(row(missing)).toMatchObject({ ...OVERFLOW, enrichAttempts: 1 });
+      expect(batchRows()[0]!.status).toBe('processed');
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'enrich_batch_result_missing',
+          batchId: 1,
+          anthropicBatchId: 'msgbatch_test_1',
+          count: 1,
+        }),
+        expect.any(String),
+      );
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_processed', done: 1, missing: 1 }),
+        expect.any(String),
+      );
+      expect(await submitDueBatch()).toBe(1);
+      expect(sentIn(1)).toEqual([`article-${missing}`]);
+    });
+
+    it('releases an article with no result line that has a summary to done, attempts and summary unchanged, and one on its last attempt to failed', async () => {
+      const legacy = seed({ enrichStatus: 'done', aiSummary: '**legacy**', enrichedAt: null }).id;
+      const lastTry = seed({ enrichAttempts: ENRICH_MAX_ATTEMPTS - 1 }).id;
+      await submitBatch([legacy, lastTry]);
+      endBatch(api.state, 'msgbatch_test_1', [UNRELATED_RESULT]);
+
+      await pollBatches();
+
+      expect(row(legacy)).toMatchObject({
+        enrichStatus: 'done',
+        enrichAttempts: 0,
+        aiSummary: '**legacy**',
+      });
+      expect(row(lastTry)).toMatchObject({
+        enrichStatus: 'failed',
+        enrichAttempts: ENRICH_MAX_ATTEMPTS,
+      });
+      expect(batchRows()[0]!.status).toBe('processed');
+    });
+
+    it('does not release an article with no result line that moved to another batch or a live run', async () => {
+      const warn = vi.spyOn(logger, 'warn');
+      const moved = seed().id;
+      const live = seed().id;
+      await submitBatch([moved, live]);
+      dbMock.mock
+        .db!.update(articles)
+        .set({ enrichBatchId: 7 })
+        .where(eq(articles.id, moved))
+        .run();
+      dbMock.mock
+        .db!.update(articles)
+        .set({ enrichStatus: 'running', enrichBatchId: null })
+        .where(eq(articles.id, live))
+        .run();
+      endBatch(api.state, 'msgbatch_test_1', [UNRELATED_RESULT]);
+
+      await pollBatches();
+
+      expect(row(moved)).toMatchObject({
+        enrichStatus: 'batched',
+        enrichBatchId: 7,
+        enrichAttempts: 0,
+      });
+      expect(row(live)).toMatchObject({
+        enrichStatus: 'running',
+        enrichBatchId: null,
+        enrichAttempts: 0,
+      });
+      expect(batchRows()[0]!.status).toBe('processed');
+      expect(warn).not.toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_result_missing' }),
         expect.any(String),
       );
     });
