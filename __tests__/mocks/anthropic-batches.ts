@@ -87,15 +87,23 @@ export interface BatchApiState {
   batches: Map<string, MessageBatch>;
   /** The result lines served for a batch, by Anthropic id. */
   results: Map<string, IndividualResponse[]>;
+  /** Calls to the list endpoint. */
+  listCalls: number;
 }
 
 /**
- * Builds a fresh in-memory state plus the three MSW handlers (create, retrieve, results).
+ * Builds a fresh in-memory state plus the MSW handlers (create, list, retrieve, results).
  * Register the handlers with `setupHandlers(...)` or `server.use(...)`.
  * @returns The state to inspect and tune, and the handlers
  */
 export function mockBatchApi(): { state: BatchApiState; handlers: ReturnType<typeof http.get>[] } {
-  const state: BatchApiState = { created: [], ids: [], batches: new Map(), results: new Map() };
+  const state: BatchApiState = {
+    created: [],
+    ids: [],
+    batches: new Map(),
+    results: new Map(),
+    listCalls: 0,
+  };
   const handlers = [
     http.post(BATCHES_URL, async ({ request }) => {
       const body = (await request.json()) as { requests: BatchApiState['created'][number] };
@@ -104,6 +112,7 @@ export function mockBatchApi(): { state: BatchApiState; handlers: ReturnType<typ
       state.ids.push(id);
       const batch = batchObject({
         id,
+        created_at: new Date().toISOString(),
         request_counts: {
           processing: body.requests.length,
           succeeded: 0,
@@ -114,6 +123,10 @@ export function mockBatchApi(): { state: BatchApiState; handlers: ReturnType<typ
       });
       state.batches.set(id, batch);
       return HttpResponse.json(batch);
+    }),
+    http.get(BATCHES_URL, () => {
+      state.listCalls += 1;
+      return HttpResponse.json(batchListPage(state));
     }),
     http.get(`${BATCHES_URL}/:id/results`, ({ params }) => {
       const lines = state.results.get(String(params.id));
@@ -129,6 +142,16 @@ export function mockBatchApi(): { state: BatchApiState; handlers: ReturnType<typ
     }),
   ];
   return { state, handlers };
+}
+
+/**
+ * The list endpoint's answer: every mocked batch, newest first, on one page.
+ * @param state - The mock state
+ * @returns The page body
+ */
+export function batchListPage(state: BatchApiState) {
+  const data = [...state.batches.values()].reverse();
+  return { data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null };
 }
 
 /**

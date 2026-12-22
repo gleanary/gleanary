@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **A lost batch create is no longer paid for twice** (article enrichment): when the batch create call times out, loses its connection or gets a 5xx, the submit looks for the batch on Anthropic's recent batch list for about 2 minutes and records it if exactly one unrecorded batch of the same size was created since the call started, instead of leaving the articles to be submitted and billed again while the first batch's results were never applied.
+
 - **Article enrichment batches have a size limit** (article enrichment): a batch now holds at most 50 MB of requests as well as 500 articles, and the rest wait for the next submit (a backfill carries them into its next batch), so 500 long documents on a 1M-context model can no longer exceed the Message Batches size limit and block every later submit.
 
 - **Article enrichment no longer pays twice for one article** (article enrichment): the ingestion hook only queues or batches articles still at `none` (or `failed`, so a PDF swept during OCR is still enriched), so an article the sweep, the reader or Generate enriched while a feed or newsletter poll was still running is not enriched again; an article with a summary but no content is marked `done` instead of being re-queued every sweep; migration 0026 treats a summary of only tabs or line breaks as no summary, like the rest of enrichment.

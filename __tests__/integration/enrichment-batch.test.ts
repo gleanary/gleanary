@@ -4,6 +4,7 @@ import { eq, sql } from 'drizzle-orm';
 import { server, setupHandlers } from '../mocks/server';
 import {
   BATCHES_URL,
+  batchListPage,
   batchObject,
   endBatch,
   failedResult,
@@ -44,6 +45,8 @@ const daysAgo = (days: number) =>
   new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
 
 const api = mockBatchApi();
+/** Lost-create lookups without the production waits. */
+const QUICK_LOOKUPS = { lostCreateLookupsMs: [0, 0, 0] };
 setupHandlers(...api.handlers);
 
 function seed(values: Partial<Parameters<typeof insertTestArticle>[1]> = {}) {
@@ -70,6 +73,32 @@ function rssSourceId() {
 function setBatchPolicy(type: 'web_save' | 'rss_feed' = 'web_save') {
   setSetting(`enrich_mode_${type}`, 'batch', { encrypted: false });
   clearSettingsCache();
+}
+
+/**
+ * The create call reaches Anthropic, which records the batch, but the response is lost (a
+ * dropped connection, as a timeout after acceptance would be).
+ */
+function acceptThenDropCreate() {
+  server.use(
+    http.post(BATCHES_URL, async ({ request }) => {
+      const body = (await request.json()) as { requests: unknown[] };
+      remoteBatch('msgbatch_lost_1', body.requests.length);
+      return HttpResponse.error();
+    }),
+  );
+}
+
+/** A batch on the remote list with `count` requests, created `createdAt`. */
+function remoteBatch(id: string, count: number, createdAt = new Date().toISOString()) {
+  api.state.batches.set(
+    id,
+    batchObject({
+      id,
+      created_at: createdAt,
+      request_counts: { processing: count, succeeded: 0, errored: 0, canceled: 0, expired: 0 },
+    }),
+  );
 }
 
 /** Answers the batch create after a live run has finished `id` with `aiSummary`. */
@@ -108,6 +137,7 @@ describe('enrichment batch path', () => {
     api.state.ids.length = 0;
     api.state.batches.clear();
     api.state.results.clear();
+    api.state.listCalls = 0;
   });
 
   afterEach(() => {
@@ -301,7 +331,9 @@ describe('enrichment batch path', () => {
       const plain = seed().id;
       const overflow = seed({ enrichStatus: 'batched', enrichBatchId: null }).id;
 
-      await expect(submitBatch([plain, overflow])).rejects.toBeInstanceOf(ExternalServiceError);
+      await expect(submitBatch([plain, overflow], QUICK_LOOKUPS)).rejects.toBeInstanceOf(
+        ExternalServiceError,
+      );
 
       expect(row(plain)).toMatchObject({ enrichStatus: 'none', enrichBatchId: null });
       expect(row(overflow)).toMatchObject(OVERFLOW);
@@ -310,6 +342,112 @@ describe('enrichment batch path', () => {
         expect.objectContaining({ event: 'enrich_batch_submit_failed', count: 2 }),
         expect.any(String),
       );
+    });
+
+    it('a create whose response was lost after Anthropic accepted it is found on the batch list and recorded, so the articles are not sent and paid for again', async () => {
+      const info = vi.spyOn(logger, 'info');
+      acceptThenDropCreate();
+      const ids = [seed().id, seed().id];
+
+      const result = await submitBatch(ids, QUICK_LOOKUPS);
+
+      expect(result).toEqual({ batchId: 1, submitted: 2, skipped: 0, deferred: [] });
+      expect(batchRows()).toMatchObject([
+        { anthropicBatchId: 'msgbatch_lost_1', status: 'in_progress', requestCount: 2 },
+      ]);
+      for (const id of ids) {
+        expect(row(id)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+      }
+      expect(info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'enrich_batch_create_recovered',
+          anthropicBatchId: 'msgbatch_lost_1',
+        }),
+        expect.any(String),
+      );
+    });
+
+    it('keeps looking when the accepted batch reaches the list only after the client gave up (a large upload still being ingested)', async () => {
+      server.use(
+        http.post(BATCHES_URL, () => HttpResponse.error()),
+        http.get(BATCHES_URL, () => {
+          api.state.listCalls += 1;
+          if (api.state.listCalls === 3) remoteBatch('msgbatch_late', 2);
+          return HttpResponse.json(batchListPage(api.state));
+        }),
+      );
+      const ids = [seed().id, seed().id];
+
+      const result = await submitBatch(ids, QUICK_LOOKUPS);
+
+      expect(result).toMatchObject({ batchId: 1, submitted: 2 });
+      expect(batchRows()).toMatchObject([{ anthropicBatchId: 'msgbatch_late' }]);
+      expect(api.state.listCalls).toBe(3);
+    });
+
+    it('a lost create response with no matching batch on the list fails as before: an older batch, one already recorded, or one of another size is not taken', async () => {
+      const recorded = 'msgbatch_recorded';
+      dbMock.mock
+        .db!.insert(aiBatches)
+        .values({ anthropicBatchId: recorded, status: 'in_progress', requestCount: 2 })
+        .run();
+      remoteBatch(recorded, 2);
+      remoteBatch('msgbatch_old', 2, '2026-01-01T00:00:00Z');
+      // An orphan of an earlier submit, created 30 s before this call started
+      remoteBatch('msgbatch_before_call', 2, new Date(Date.now() - 30_000).toISOString());
+      remoteBatch('msgbatch_other_size', 3);
+      server.use(http.post(BATCHES_URL, () => HttpResponse.error()));
+      const ids = [seed().id, seed().id];
+
+      await expect(submitBatch(ids, QUICK_LOOKUPS)).rejects.toBeInstanceOf(ExternalServiceError);
+
+      expect(api.state.listCalls).toBe(3);
+      expect(batchRows()).toHaveLength(1);
+      for (const id of ids) {
+        expect(row(id)).toMatchObject({ enrichStatus: 'none', enrichBatchId: null });
+      }
+    });
+
+    it('does not guess between two matching batches on the list: fails and logs enrich_batch_create_ambiguous', async () => {
+      const error = vi.spyOn(logger, 'error');
+      remoteBatch('msgbatch_a', 2);
+      remoteBatch('msgbatch_b', 2);
+      server.use(http.post(BATCHES_URL, () => HttpResponse.error()));
+      const ids = [seed().id, seed().id];
+
+      await expect(submitBatch(ids, QUICK_LOOKUPS)).rejects.toBeInstanceOf(ExternalServiceError);
+
+      expect(api.state.listCalls).toBe(1);
+      expect(batchRows()).toHaveLength(0);
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'enrich_batch_create_ambiguous', matches: 2 }),
+        expect.any(String),
+      );
+    });
+
+    it('a create the API rejected (4xx) is not looked up on the list', async () => {
+      server.use(
+        http.post(BATCHES_URL, () => HttpResponse.json({ error: 'bad' }, { status: 400 })),
+      );
+      remoteBatch('msgbatch_unrelated', 1);
+
+      await expect(submitBatch([seed().id])).rejects.toBeInstanceOf(ExternalServiceError);
+
+      expect(api.state.listCalls).toBe(0);
+      expect(batchRows()).toHaveLength(0);
+    });
+
+    it('a failing list call after a lost create fails the submit as before', async () => {
+      server.use(
+        http.post(BATCHES_URL, () => HttpResponse.error()),
+        http.get(BATCHES_URL, () => HttpResponse.error()),
+      );
+      const id = seed().id;
+
+      await expect(submitBatch([id], QUICK_LOOKUPS)).rejects.toBeInstanceOf(ExternalServiceError);
+
+      expect(row(id)).toMatchObject({ enrichStatus: 'none', enrichBatchId: null });
+      expect(batchRows()).toHaveLength(0);
     });
 
     it('creates the batch with no SDK retry and its own timeout: a retry after a timeout the API accepted would pay for a second batch', async () => {

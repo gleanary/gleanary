@@ -14,6 +14,8 @@ import {
   type SQL,
 } from 'drizzle-orm';
 import type Anthropic from '@anthropic-ai/sdk';
+import { APIConnectionError, APIError } from '@anthropic-ai/sdk/error';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { db } from '@/db';
 import { aiBatches, articles, sources } from '@/db/schema';
 import { logger } from '@/lib/logger';
@@ -77,9 +79,22 @@ export const BATCH_STUCK_HOURS = 48;
 /**
  * The create call carries up to `BATCH_MAX_REQUESTS` article texts, so it gets its own
  * timeout and no SDK retry: a retry after a timeout the API had in fact accepted would
- * create and pay for a second batch that nothing records.
+ * create and pay for a second batch. A lost response is looked up instead
+ * (`findAcceptedBatch`).
  */
 const BATCH_CREATE_TIMEOUT_MS = 120_000;
+/**
+ * Clock difference allowed between this server and Anthropic when matching a lost create.
+ * Small on purpose: a batch created before the call started (an earlier submit's orphan,
+ * another client on the key) must not be taken.
+ */
+const CREATE_CLOCK_SKEW_MS = 5_000;
+/**
+ * Waits before each batch-list lookup after a create whose outcome is unknown (about 2 min
+ * in all): when the client gives up, the API may still be ingesting a large upload and
+ * create the batch only afterwards.
+ */
+const LOST_CREATE_LOOKUPS_MS = [0, 15_000, 30_000, 60_000];
 /** Anthropic keeps batch results this long; an unprocessed batch past it is failed. */
 export const BATCH_RESULTS_RETENTION_DAYS = 29;
 
@@ -189,6 +204,8 @@ export interface SubmitBatchOptions {
   where?: SQL;
   /** Byte budget per batch (default `BATCH_MAX_BYTES`; tests set it small). */
   maxBytes?: number;
+  /** Waits before each lost-create lookup (default `LOST_CREATE_LOOKUPS_MS`; tests: zeros). */
+  lostCreateLookupsMs?: number[];
 }
 
 /**
@@ -220,6 +237,89 @@ export async function submitBatch(
   }
   if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0, deferred: [] };
   return serializeSubmit(() => submitBatchNow(ids, options));
+}
+
+/**
+ * Whether a failed create may still have reached Anthropic: no response (timeout, dropped
+ * connection) or a 5xx. A 4xx is a rejection, so nothing was created.
+ */
+function createOutcomeUnknown(error: unknown): boolean {
+  if (error instanceof APIConnectionError) return true;
+  return error instanceof APIError && (error.status ?? 0) >= 500;
+}
+
+/**
+ * Looks for the batch a failed create may have made, once per `lookupsMs` wait, on
+ * Anthropic's recent batch list (`lookUpAcceptedBatch`). Stops at the first match, or when
+ * several match (not guessed between). Submits run one at a time, so a single match is ours.
+ */
+async function findAcceptedBatch(
+  client: Anthropic,
+  count: number,
+  startedAt: number,
+  lookupsMs: number[],
+): Promise<Anthropic.Messages.MessageBatch | null> {
+  for (const waitMs of lookupsMs) {
+    if (waitMs > 0) await sleep(waitMs);
+    const found = await lookUpAcceptedBatch(client, count, startedAt);
+    if (found === 'ambiguous') return null;
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * One lookup: the batch created since `startedAt` (less `CREATE_CLOCK_SKEW_MS`) with `count`
+ * requests that no `ai_batches` row records. A failing list call finds nothing.
+ */
+async function lookUpAcceptedBatch(
+  client: Anthropic,
+  count: number,
+  startedAt: number,
+): Promise<Anthropic.Messages.MessageBatch | 'ambiguous' | null> {
+  let recent: Anthropic.Messages.MessageBatch[];
+  try {
+    recent = (await client.messages.batches.list({ limit: 20 })).data;
+  } catch (error) {
+    logger.warn(
+      { err: error, event: 'enrich_batch_list_failed' },
+      'Batch list could not be read after a failed create',
+    );
+    return null;
+  }
+  const candidates = recent.filter((batch) => {
+    const counts = batch.request_counts;
+    const total =
+      counts.processing + counts.succeeded + counts.errored + counts.canceled + counts.expired;
+    return total === count && Date.parse(batch.created_at) >= startedAt - CREATE_CLOCK_SKEW_MS;
+  });
+  if (candidates.length === 0) return null;
+  const recorded = new Set(
+    db
+      .select({ id: aiBatches.anthropicBatchId })
+      .from(aiBatches)
+      .where(
+        inArray(
+          aiBatches.anthropicBatchId,
+          candidates.map((batch) => batch.id),
+        ),
+      )
+      .all()
+      .map((row) => row.id),
+  );
+  const matches = candidates.filter((batch) => !recorded.has(batch.id));
+  if (matches.length > 1) {
+    logger.error(
+      {
+        event: 'enrich_batch_create_ambiguous',
+        matches: matches.length,
+        anthropicBatchIds: matches.map((batch) => batch.id),
+      },
+      'Several unrecorded batches match a failed create; none is taken',
+    );
+    return 'ambiguous';
+  }
+  return matches[0] ?? null;
 }
 
 /** `submitBatch`'s body: read → create → stamp. Call only through `serializeSubmit`. */
@@ -300,19 +400,35 @@ async function submitBatchNow(
   }
 
   let batch: Anthropic.Messages.MessageBatch;
+  const createStartedAt = Date.now();
   try {
     batch = await client.messages.batches.create(
       { requests },
       { maxRetries: 0, timeout: BATCH_CREATE_TIMEOUT_MS },
     );
   } catch (error) {
-    logger.warn(
-      { err: error, event: 'enrich_batch_submit_failed', count: requests.length },
-      'Enrichment batch could not be submitted',
-    );
-    throw new ExternalServiceError(
-      'Claude API',
-      error instanceof Error ? error.message : 'Batch submission failed',
+    const recovered = createOutcomeUnknown(error)
+      ? await findAcceptedBatch(
+          client,
+          requests.length,
+          createStartedAt,
+          options.lostCreateLookupsMs ?? LOST_CREATE_LOOKUPS_MS,
+        )
+      : null;
+    if (!recovered) {
+      logger.warn(
+        { err: error, event: 'enrich_batch_submit_failed', count: requests.length },
+        'Enrichment batch could not be submitted',
+      );
+      throw new ExternalServiceError(
+        'Claude API',
+        error instanceof Error ? error.message : 'Batch submission failed',
+      );
+    }
+    batch = recovered;
+    logger.info(
+      { err: error, event: 'enrich_batch_create_recovered', anthropicBatchId: recovered.id },
+      'Batch create failed after Anthropic accepted it; the batch was found on the list',
     );
   }
 
