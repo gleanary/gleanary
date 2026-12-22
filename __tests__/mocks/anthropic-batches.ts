@@ -118,9 +118,9 @@ export function mockBatchApi(): { state: BatchApiState; handlers: ReturnType<typ
     http.get(`${BATCHES_URL}/:id/results`, ({ params }) => {
       const lines = state.results.get(String(params.id));
       if (!lines) return HttpResponse.json({ error: 'not found' }, { status: 404 });
-      return HttpResponse.text(lines.map((line) => JSON.stringify(line)).join('\n') + '\n', {
-        headers: { 'Content-Type': 'application/x-jsonl' },
-      });
+      // An empty list is an empty body: a lone '\n' is a blank line the SDK's JSONL decoder rejects.
+      const body = lines.map((line) => `${JSON.stringify(line)}\n`).join('');
+      return HttpResponse.text(body, { headers: { 'Content-Type': 'application/x-jsonl' } });
     }),
     http.get(`${BATCHES_URL}/:id`, ({ params }) => {
       const batch = state.batches.get(String(params.id));

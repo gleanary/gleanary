@@ -1041,6 +1041,13 @@ describe('enrichment batch path', () => {
       );
       expect(await submitDueBatch()).toBe(1);
       expect(sentIn(1)).toEqual([`article-${missing}`]);
+
+      // The retry's batch ends with no result line at all: released again, one more attempt.
+      endBatch(api.state, 'msgbatch_test_2', []);
+      await pollBatches();
+
+      expect(row(missing)).toMatchObject({ ...OVERFLOW, enrichAttempts: 2 });
+      expect(batchRows()[1]!.status).toBe('processed');
     });
 
     it('releases an article with no result line that has a summary to done, attempts and summary unchanged, and one on its last attempt to failed', async () => {
