@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Article enrichment batches have a size limit** (article enrichment): a batch now holds at most 50 MB of requests as well as 500 articles, and the rest wait for the next submit (a backfill carries them into its next batch), so 500 long documents on a 1M-context model can no longer exceed the Message Batches size limit and block every later submit.
+
 - **Article enrichment no longer pays twice for one article** (article enrichment): the ingestion hook only queues or batches articles still at `none` (or `failed`, so a PDF swept during OCR is still enriched), so an article the sweep, the reader or Generate enriched while a feed or newsletter poll was still running is not enriched again; an article with a summary but no content is marked `done` instead of being re-queued every sweep; migration 0026 treats a summary of only tabs or line breaks as no summary, like the rest of enrichment.
 
 - **Article enrichment batch submit fixes** (article enrichment): batch submits run one at a time, so a scheduler tick during a backfill (or two backfills) no longer sends and pays for the same articles twice; the scheduler's batch submit only picks up never-attempted `batch`-policy articles saved in the last 14 days, like the auto sweep (older ones go through the backfill; a retry after a failed batch request and bulk overflow are still submitted whatever their age); `enrich_batch_max_age_days` now accepts 1–11 days, so its trigger fires with a 3-day margin inside that window (a stored larger value is capped).

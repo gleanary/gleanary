@@ -124,7 +124,7 @@ describe('enrichment batch path', () => {
 
       const result = await submitBatch([web, rss]);
 
-      expect(result).toEqual({ batchId: 1, submitted: 2, skipped: 0 });
+      expect(result).toEqual({ batchId: 1, submitted: 2, skipped: 0, deferred: [] });
       const [requests] = api.state.created;
       expect(requests).toHaveLength(2);
       const byId = new Map(requests!.map((r) => [r.custom_id, r.params]));
@@ -186,7 +186,12 @@ describe('enrichment batch path', () => {
       const empty = seed({ contentMarkdown: '', contentText: '   ' }).id;
       const full = seed().id;
 
-      expect(await submitBatch([empty, full])).toEqual({ batchId: 1, submitted: 1, skipped: 1 });
+      expect(await submitBatch([empty, full])).toEqual({
+        batchId: 1,
+        submitted: 1,
+        skipped: 1,
+        deferred: [],
+      });
 
       expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${full}`]);
       expect(row(empty)).toMatchObject({
@@ -212,6 +217,7 @@ describe('enrichment batch path', () => {
         batchId: 1,
         submitted: 1,
         skipped: 1,
+        deferred: [],
       });
 
       expect(row(done)).toMatchObject({
@@ -224,8 +230,18 @@ describe('enrichment batch path', () => {
 
     it('creates no batch when every article is skipped or the list is empty', async () => {
       const empty = seed({ contentMarkdown: '', contentText: '' }).id;
-      expect(await submitBatch([])).toEqual({ batchId: null, submitted: 0, skipped: 0 });
-      expect(await submitBatch([empty])).toEqual({ batchId: null, submitted: 0, skipped: 1 });
+      expect(await submitBatch([])).toEqual({
+        batchId: null,
+        submitted: 0,
+        skipped: 0,
+        deferred: [],
+      });
+      expect(await submitBatch([empty])).toEqual({
+        batchId: null,
+        submitted: 0,
+        skipped: 1,
+        deferred: [],
+      });
       expect(api.state.created).toHaveLength(0);
       expect(batchRows()).toHaveLength(0);
     });
@@ -239,6 +255,44 @@ describe('enrichment batch path', () => {
 
       expect(row(scheduled)).toMatchObject({ enrichStatus: 'batched', enrichAttempts: 2 });
       expect(row(manual)).toMatchObject({ enrichStatus: 'batched', enrichAttempts: 0 });
+    });
+
+    it('stops adding requests at the byte budget: the rest stay as they were for the next submit, and one request always goes', async () => {
+      const [first, second, third] = [seed().id, seed().id, seed().id];
+
+      const result = await submitBatch([first!, second!, third!], { maxBytes: 1 });
+
+      expect(result).toEqual({ batchId: 1, submitted: 1, skipped: 0, deferred: [second, third] });
+      expect(api.state.created[0]!.map((r) => r.custom_id)).toEqual([`article-${first}`]);
+      expect(row(first!)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });
+      for (const id of [second!, third!]) {
+        expect(row(id)).toMatchObject({ enrichStatus: 'none', enrichBatchId: null });
+      }
+    });
+
+    it('fills a batch up to the byte budget, not past it', async () => {
+      const ids = [seed().id, seed().id, seed().id];
+      await submitBatch(ids);
+      const sizes = api.state.created[0]!.map((r) => Buffer.byteLength(JSON.stringify(r)));
+      api.state.created.length = 0;
+      dbMock.setup();
+      const again = [seed().id, seed().id, seed().id];
+
+      const result = await submitBatch(again, { maxBytes: sizes[0]! + sizes[1]! });
+
+      expect(result).toMatchObject({ submitted: 2, deferred: [again[2]] });
+    });
+
+    it('submitBatches carries the articles a batch could not fit into the next batch, so a backfill sends every article', async () => {
+      const ids = [seed().id, seed().id, seed().id];
+
+      const result = await submitBatches(ids, { manual: true, maxBytes: 1 });
+
+      expect(result).toEqual({ batches: 3, submitted: 3, skipped: 0 });
+      expect(api.state.created.map((requests) => requests.map((r) => r.custom_id))).toEqual(
+        ids.map((id) => [`article-${id}`]),
+      );
+      expect(ids.map((id) => row(id).enrichStatus)).toEqual(['batched', 'batched', 'batched']);
     });
 
     it('a create failure leaves every article as it was, writes no ai_batches row and logs enrich_batch_submit_failed', async () => {
@@ -302,7 +356,12 @@ describe('enrichment batch path', () => {
         }),
       );
 
-      expect(await submitBatch([taken, kept])).toEqual({ batchId: 1, submitted: 2, skipped: 0 });
+      expect(await submitBatch([taken, kept])).toEqual({
+        batchId: 1,
+        submitted: 2,
+        skipped: 0,
+        deferred: [],
+      });
 
       expect(row(taken)).toMatchObject({ enrichStatus: 'running', enrichBatchId: null });
       expect(row(kept)).toMatchObject({ enrichStatus: 'batched', enrichBatchId: 1 });

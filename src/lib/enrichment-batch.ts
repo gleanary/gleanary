@@ -58,8 +58,17 @@ import type { AiBatch, EnrichBackfillScope, SourceType } from '@/types';
  * `submitBatch` directly.
  */
 
-/** Articles per batch request (and per tick): anything left over goes in the next tick. */
+/**
+ * Articles per batch request (and per tick): anything left over goes in the next tick. A
+ * batch can hold fewer under `BATCH_MAX_BYTES`.
+ */
 export const BATCH_MAX_REQUESTS = 500;
+/**
+ * Serialized request bytes per batch. The API takes up to 256 MB, but the body is built in
+ * memory on a small server, and a smaller upload stays inside `BATCH_CREATE_TIMEOUT_MS`.
+ * Articles past it wait for the next submit; one request always goes.
+ */
+export const BATCH_MAX_BYTES = 50 * 1024 * 1024;
 /**
  * A batch still `in_progress` locally this long after submit is checked with Anthropic
  * (which ends every batch within 24 h): ended → applied, else or unreachable → failed.
@@ -101,6 +110,8 @@ export interface SubmitBatchResult {
    * `done`). An article a live run or another batch owns is not read, so not counted.
    */
   skipped: number;
+  /** Articles past the byte budget (`BATCH_MAX_BYTES`): not sent, left as they were. */
+  deferred: number[];
 }
 
 /**
@@ -176,6 +187,8 @@ export interface SubmitBatchOptions {
   manual?: boolean;
   /** Extra condition each article must still meet when its batch is built. */
   where?: SQL;
+  /** Byte budget per batch (default `BATCH_MAX_BYTES`; tests set it small). */
+  maxBytes?: number;
 }
 
 /**
@@ -205,7 +218,7 @@ export async function submitBatch(
   if (ids.length > BATCH_MAX_REQUESTS) {
     throw new Error(`submitBatch: at most ${BATCH_MAX_REQUESTS} articles per batch`);
   }
-  if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0 };
+  if (ids.length === 0) return { batchId: null, submitted: 0, skipped: 0, deferred: [] };
   return serializeSubmit(() => submitBatchNow(ids, options));
 }
 
@@ -237,9 +250,12 @@ async function submitBatchNow(
   // One vocabulary aggregate for the whole batch (the live path runs one per article).
   const vocabulary = getArticleTagVocabulary(ids);
   const modelOf = enrichModelResolver();
+  const maxBytes = options.maxBytes ?? BATCH_MAX_BYTES;
   const requests: BatchRequest[] = [];
   const requested: number[] = [];
   const empty: number[] = [];
+  const deferred: number[] = [];
+  let bytes = 0;
   for (const row of rows) {
     if (row.content === null) {
       empty.push(row.id);
@@ -253,10 +269,17 @@ async function submitBatchNow(
       content: row.content,
       maxInputTokens,
     });
-    requests.push({
+    const request = {
       custom_id: `article-${row.id}${prepared.truncated ? '-t' : ''}`,
       params: prepared.params,
-    });
+    };
+    const size = Buffer.byteLength(JSON.stringify(request));
+    if (requests.length > 0 && bytes + size > maxBytes) {
+      deferred.push(row.id);
+      continue;
+    }
+    bytes += size;
+    requests.push(request);
     requested.push(row.id);
   }
 
@@ -272,7 +295,9 @@ async function submitBatchNow(
       'Articles without content left out of the batch',
     );
   }
-  if (requests.length === 0) return { batchId: null, submitted: 0, skipped: empty.length };
+  if (requests.length === 0) {
+    return { batchId: null, submitted: 0, skipped: empty.length, deferred };
+  }
 
   let batch: Anthropic.Messages.MessageBatch;
   try {
@@ -337,10 +362,11 @@ async function submitBatchNow(
       anthropicBatchId: batch.id,
       count: requests.length,
       skipped: empty.length,
+      deferred: deferred.length,
     },
     'Enrichment batch submitted',
   );
-  return { batchId: created.id, submitted: requests.length, skipped: empty.length };
+  return { batchId: created.id, submitted: requests.length, skipped: empty.length, deferred };
 }
 
 /** Outcome of `submitBatches`. */
@@ -353,7 +379,8 @@ export interface SubmitBatchesResult {
 
 /**
  * Submits any number of articles, `BATCH_MAX_REQUESTS` per batch, one `submitBatch` after
- * the other (the backfill). A submit failure propagates after the batches already accepted.
+ * the other (the backfill). Articles a batch could not fit in its byte budget go first in the
+ * next one. A submit failure propagates after the batches already accepted.
  * @param ids - Article ids
  * @param options - As `submitBatch`
  * @returns The number of batches created and the request counts
@@ -363,8 +390,12 @@ export async function submitBatches(
   options: SubmitBatchOptions = {},
 ): Promise<SubmitBatchesResult> {
   const total: SubmitBatchesResult = { batches: 0, submitted: 0, skipped: 0 };
-  for (let i = 0; i < ids.length; i += BATCH_MAX_REQUESTS) {
-    const result = await submitBatch(ids.slice(i, i + BATCH_MAX_REQUESTS), options);
+  let pending = ids;
+  while (pending.length > 0) {
+    const result = await submitBatch(pending.slice(0, BATCH_MAX_REQUESTS), options);
+    // Each round consumes its slice and only deferred ids come back; at least one request
+    // goes whenever any article has content, so `pending` shrinks every round.
+    pending = [...result.deferred, ...pending.slice(BATCH_MAX_REQUESTS)];
     if (result.batchId !== null) total.batches += 1;
     total.submitted += result.submitted;
     total.skipped += result.skipped;
