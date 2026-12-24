@@ -454,10 +454,12 @@ describe('ContextPanel mobile sheet', () => {
     renderShell();
     openSheet();
     await flushTimers();
-    // Radix dismisses a primary-button press outside on the click that completes it
+    // Radix dismisses a primary-button press outside on the click that completes it,
+    // and since radix-ui 1.8.2 it dispatches that dismissal after React's current commit
     const overlay = screen.getByTestId('context-panel-sheet-overlay');
     fireEvent.pointerDown(overlay, { button: 0 });
     fireEvent.click(overlay);
+    await flushTimers();
     expect(sheet()).toBeNull();
   });
 
