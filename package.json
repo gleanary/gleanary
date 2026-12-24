@@ -33,7 +33,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
-    "approx-string-match": "^2.0.1",
+    "approx-string-match": "^2.0.3",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.2.0",
     "class-variance-authority": "^0.7.1",
