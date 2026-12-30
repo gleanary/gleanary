@@ -305,7 +305,12 @@ never blocks the others.
   7-day cooldown (none for security updates), dev patch/minor bumps grouped, `react` +
   `react-dom` + their `@types` grouped (react-dom pins an exact react peer), `react-pdf` +
   `pdfjs-dist` grouped (an npm override keeps one pdfjs-dist copy, see `pdf-import.md`).
-- **Hands-on triage:** the `/babysit-deps` Claude Code command uses the same policy.
+- **Hands-on triage:** the `/babysit-deps` Claude Code command uses the same policy. Its
+  helper scripts in `.claude/scripts/deps/` import the gate (`supplyChainRules`,
+  `diffLockfiles`, `registryFact`), the record parser (`recordFrom`) and the CLI's
+  registry and malware lookups, so local checks match the agent's. A PR the merge train
+  updated (it merges main in and regenerates the lockfile) fails this agent's `author`
+  gate; the train merges it in the same run.
 - **Architecture context:** [`architecture.md` §9.5](../architecture.md#95-dependency-updates-deps-agent).
 - **Cost:** one Claude assessment per set of package versions. A Dependabot rebase reuses
   it (every gate is still re-checked on the new commit); a newer version, a policy edit or

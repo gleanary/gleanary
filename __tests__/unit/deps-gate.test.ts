@@ -11,6 +11,7 @@ import {
   decide,
   diffLockfiles,
   evaluateRules,
+  supplyChainRules,
   diffTargets,
   latestCheckRuns,
   lockFingerprint,
@@ -1307,5 +1308,71 @@ describe('twelfth review: gate', () => {
       { name: 'Optional', status: 'completed', conclusion: 'skipped' },
     ];
     expect(statusOf(cleanFacts({ checks: extra }), 'checks')).toBe('pass');
+  });
+});
+
+describe('supplyChainRules', () => {
+  it('returns exactly the lockfile/registry rules evaluateRules places in the record', () => {
+    const facts = cleanFacts({
+      malware: ['GHSA-xxxx (zod)'],
+      lock: {
+        added: [],
+        newInstallScripts: [],
+        changed: [],
+        foreignSources: ['x@1 from https://evil.example/x.tgz'],
+      },
+    });
+    const all = new Map(evaluateRules(facts).map((r) => [r.id, r]));
+    const sc = supplyChainRules(facts);
+    expect(Object.keys(sc).sort()).toEqual([
+      'cooldown',
+      'installScripts',
+      'malware',
+      'newPackages',
+      'provenance',
+      'publisher',
+      'registry',
+      'sources',
+    ]);
+    for (const [id, rule] of Object.entries(sc)) expect(all.get(id)).toEqual(rule);
+    expect(sc.malware.status).toBe('fail');
+    expect(sc.sources.status).toBe('fail');
+  });
+
+  it('needs no PR-shape facts (author, checks, assessment)', () => {
+    const rules = supplyChainRules({
+      lock: { added: [], newInstallScripts: [], changed: [] },
+      registry: [],
+      malware: [],
+      now: NOW,
+    });
+    expect(Object.values(rules).every((r) => r.status === 'pass')).toBe(true);
+  });
+});
+
+describe('registryFact', () => {
+  it('carries the previous version and its maintainers for the publisher hard stop', () => {
+    const doc = {
+      time: { '1.0.1': '2026-10-01T00:00:00Z' },
+      versions: {
+        '1.0.0': {
+          attested: false,
+          publisher: 'alice',
+          installCmd: null,
+          repo: null,
+          maintainers: ['alice', 'bob'],
+        },
+        '1.0.1': {
+          attested: false,
+          publisher: 'bob',
+          installCmd: null,
+          repo: null,
+          maintainers: ['alice', 'bob'],
+        },
+      },
+    };
+    const fact = registryFact({ name: 'x', from: '1.0.0', to: '1.0.1', direct: true, doc });
+    expect(fact.from).toBe('1.0.0');
+    expect(fact.prevMaintainers).toEqual(['alice', 'bob']);
   });
 });

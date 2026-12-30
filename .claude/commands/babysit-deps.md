@@ -18,13 +18,33 @@ dossiers (fanned out, read-only) → decide (inline, serial). Workers gather evi
 make every call and perform every mutation. Be decisive within the policy; only stop to ask
 on genuine judgment calls.
 
+## Helper scripts (`.claude/scripts/deps/`)
+
+The deterministic steps are checked-in Node scripts that reuse the deps-agent's own code
+(`.github/deps-agent/gate.mjs` rules and lockfile diff, `record.mjs` record parsing,
+`cli.mjs` registry and malware lookups), so local checks and the unattended agent agree.
+Don't re-implement them inline in `/tmp`.
+
+| Script                                | Does                                                                                                                                                                                          | Mutates                                          |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `triage.mjs [<pr>...]`                | One row per open Dependabot PR: declared updates, introduced versions, patch-only, CI, deps-agent record. Prints `dossierPrs` for Phase B                                                     | nothing                                          |
+| `vet.mjs <pr>`                        | Supply-chain verdict for the current head: full checks on versions not yet in the ledger, plus a matching deps-agent record's code review and flags. Exit 0 clean, 2 flags/aging, 3 hard stop | the local ledger (`.local/deps-vet/ledger.json`) |
+| `vet.mjs <pr> --resolve "<evidence>"` | Records the current flags as investigated, for this exact lockfile state. Refuses hard stops and waits                                                                                        | the local ledger                                 |
+| `train.mjs <pr>...`                   | Serial merge train: brings each head up to date with main itself, re-vets, waits for green CI, merges at the vetted SHA                                                                       | pushes to PR branches, merges                    |
+
+- Run them outside the sandbox (`gh` reads the keychain, npm reads the registry). If the
+  active `gh` account can't see the repo, set `GH_TOKEN` for one that can.
+- Diffs are taken against the head's merge-base with main, so a stale branch does not show
+  main's newer versions as introduced.
+- Run long scripts with `run_in_background`. If you pipe through `tee`, use
+  `set -o pipefail`, or a STOP exits 0. Logs are in UTC, like GitHub's timestamps.
+
 ## Phase A — Preflight (inline)
 
 1. Verify auth: `gh auth status`. If the token is invalid, STOP and tell the user to run
    `! gh auth refresh -h github.com` — nothing below works without it.
-2. Enumerate targets:
-   - If `$ARGUMENTS` is a PR number, operate on just that PR.
-   - Otherwise: `gh pr list --author "app/dependabot" --state open --json number,title,headRefName,labels,mergeable,mergeStateStatus --limit 50`
+2. Enumerate and classify: `node .claude/scripts/deps/triage.mjs` (or
+   `triage.mjs $ARGUMENTS` for one PR). It prints a table on stderr and JSON on stdout.
 3. Print the list.
 4. **A.5 — main CI baseline** (one inline check so N workers don't each re-analyze the same
    failure): `gh run list --branch main --workflow CI --limit 3 --json databaseId,conclusion`.
@@ -36,13 +56,21 @@ on genuine judgment calls.
 
 ## Phase B — Dossiers
 
-**Single PR** (`$ARGUMENTS` given, or only one open): build the dossier inline — run the
-worker steps yourself (classify, diff, changelog, usage cross-ref, CI status; they are
-spelled out in the workflow script). The fan-out is overhead for one PR.
+**No dossier for patch-only PRs with green CI.** `triage.mjs` marks a PR `patchOnly` when
+every declared update is a patch and no introduced version is a major jump (a patch bump
+that pulls a transitive major, like mailparser 3.15.9 → nodemailer 11, still gets a
+dossier). For those PRs, `vet.mjs` and green CI are the evidence. Glance at the release
+notes in the PR body, and if the deps-agent record's `codeReview` is not passing, read the
+published-code diff yourself before merging. `dossierPrs` in the triage output lists every
+other PR.
 
-**Multiple PRs**: run the `dep-triage` workflow — invoke it by scriptPath
+**One PR needs a dossier** (`$ARGUMENTS` given, or only one in `dossierPrs`): build it
+inline. Run the worker steps yourself (classify, diff, changelog, usage cross-ref, CI
+status; they are spelled out in the workflow script). The fan-out is overhead for one PR.
+
+**Several PRs need dossiers**: run the `dep-triage` workflow. Invoke it by scriptPath
 (`.claude/workflows/dep-triage.js`), not by name (name resolution can be stale), passing
-`args: { prs: [{number, title}, ...], mainCi: "<the A.5 one-liner>" }`. It fans out one
+`args: { prs: <dossierPrs>, mainCi: "<the A.5 one-liner>" }`. It fans out one
 **read-only** worker per PR and returns one dossier each: semver delta, diff cleanliness,
 breaking changes cross-referenced against our actual usage (file:line), deprecations,
 security fixes, adoptable features, engine/peer-dep implications, CI status (baseline-aware:
@@ -67,6 +95,29 @@ candidates, then escalations. **Never act on two PRs concurrently** — every np
 
 **Supply-chain checks: a failure is a question to investigate, not an automatic stop**,
 except for the hard stops.
+
+Run `node .claude/scripts/deps/vet.mjs <n>` for every PR. It does the checks below without
+repeating work:
+
+- **Checks only new versions.** Introduced versions missing from the local ledger get the
+  deps-agent's registry rules (cooldown, provenance, publisher, install scripts), the
+  publisher-to-unknown-person check for direct and transitive versions, and `npm audit
+signatures`. Versions vetted before are skipped, except packages that run an install
+  script, which are always re-checked. The lockfile-only rules (sources, new packages)
+  always see the whole lockfile.
+- **Adds the deps-agent record** when it was evaluated on this head commit, or on any head
+  that introduces exactly the same versions (same `lockFingerprint`). It adds what only the
+  record has: its LLM `codeReview` and its other failing fence rules, as flags. It never
+  replaces the local checks: the agent does not check transitive publishers or signatures,
+  and a regenerated lockfile can change `resolved` URLs without changing the fingerprint.
+- **Always re-queries the malware feed** for every introduced version, because an advisory
+  can appear after vetting.
+
+Exit 3 is a hard stop (escalate). Exit 2 is a flag to investigate or a version still aging
+(wait). After investigating, record the evidence with `vet.mjs <n> --resolve "<what you
+found>"`. It applies only to that exact lockfile state, so a later re-resolution asks again.
+The script cannot do the LLM code review: that stays the record's `codeReview`, the dossier,
+or your own read of the diff.
 
 - 🛑 **Hard stop (escalate, never resolve yourself)** when ANY holds for a version the PR
   introduces (direct or transitive):
@@ -141,62 +192,51 @@ package code on this laptop, which holds real credentials (`.env`, SSH keys, the
 token). A compromised release would run here before any gate sees it. Check out and run a
 PR locally ONLY when all of these hold for its current head commit:
 
-1. No hard stop applies (step 1), and the PR's deps-agent decision record (the comment by
-   the deps-agent App) shows `cooldown`, `malware`, `installScripts`, `provenance`,
-   `publisher` and `codeReview` passing for this head SHA, or each one failing has been
-   investigated and resolved with recorded evidence (step 1). Without a current record,
-   check it yourself:
-   - every updated version is at least 7 days old (`npm view <pkg> time --json`);
-   - no malware advisory: `gh api -X GET /advisories -f type=malware -f ecosystem=npm -f affects=<pkg>@<version>`
-     returns `[]` for each updated version;
-   - no lockfile entry that is added or changes version has `"hasInstallScript": true`
-     (check the entry in the new lockfile, not just the diff: a version bump of a package
-     that already runs a script leaves that line unchanged).
+1. `vet.mjs <n>` exits 0 for this head, or every flag it reported was investigated and
+   recorded with `--resolve`. It checks age, malware, install scripts (from the new
+   lockfile entry, not just the diff), provenance and publisher itself, and adds the
+   matching deps-agent record's `codeReview`. When `source` doesn't mention the record,
+   no code review ran: read the package diff yourself before checking out.
 2. You install with `--ignore-scripts`, as above.
 
 If any check fails, do NOT check out. Escalate to the user with the proposed fix as a patch
 in your message, and let CI (which has no secrets) be the only place the new code runs.
 
-### 3. After every merge — overlap the rebases, refresh before acting
+### 3. The merge train — update each branch ourselves, re-vet, merge at the vetted SHA
 
-Immediately after each merge, comment `@dependabot rebase` on **all** remaining queue PRs
-that only carry Dependabot's commits, so
-their rebases run while you wait on the next one. `mergeable`/`mergeStateStatus` and CI go
-stale the moment a sibling merges. Before acting on the next PR:
-`gh pr view <n> --json state,mergeable,mergeStateStatus,headRefOid` and `gh pr checks <n>`;
-wait for the rebase + re-run rather than forcing. The repo does not require branches to be
-up to date, so a stale pre-rebase head can look mergeable: wait until `headRefOid` differs
-from the SHA you vetted (or the rebase is confirmed a no-op) before merging.
+Every merge makes the siblings' lockfiles stale. Waiting on `@dependabot rebase` costs 15
+to 60+ minutes per PR (it was ~80% of a 4.5 h run on 2026-12-30), so once the PRs are
+vetted and their flags resolved, run the train in the background:
 
-**A rebase can change the versions, not just the base.** `@dependabot rebase` re-resolves
-the update, so a PR vetted at one version can come back at a newer release, and a group PR
-can come back with dozens of new transitive versions. (On 2026-12-20 this put 69 unvetted
-versions on main: sdk 1.14→1.20, lucide-react 1.79→1.91, marked 18.3→18.4.1, and most of
-the dev group.) So at vetting time, record each PR's head SHA and its introduced versions
-(name@version for every lockfile entry added or changed against main). Whenever a PR's
-head moves, before merging:
+```bash
+mkdir -p .local/deps-vet; set -o pipefail; node .claude/scripts/deps/train.mjs <n1> <n2> ... 2>&1 | tee .local/deps-vet/train.log
+```
 
-1. Re-diff the new head's `package-lock.json` against current `main`, and list every
-   introduced name@version that is not in the recorded set.
-2. If that list is empty, update the recorded head SHA and continue.
-3. Otherwise, run every step-1 hard-stop check on the new versions: malware advisory,
-   `resolved` source, install scripts, publisher vs the previous version's maintainers,
-   7-day age, and `npm audit signatures` on the new head's lockfile in a scratch directory.
-   For a new version of a direct dependency, also re-read its changelog from the vetted
-   version to the new one and re-check its breaking changes against our usage (step 1,
-   Migrate). Investigate soft flags the same way as in step 1.
-4. Merge only with `--match-head-commit` set to the SHA you just re-vetted. If a hard stop
-   fires, escalate that PR and continue the train with the others.
+For each PR, the train brings a stale head up to date itself, re-vets it, and merges it at
+that exact SHA once CI is green. The step-by-step mechanics are in the `train.mjs` header.
+The policy points:
 
-The same applies to any automated train script: it must compare the head SHA against the
-vetted one and stop for re-vetting on a mismatch, never merge just because CI is green.
+- **It merges main in rather than rebasing.** A rebase needs a force push, which
+  `.claude/secret-scanner.sh` blocks. PRs are squash-merged, so main ends up the same.
+  Regenerating the lockfile (`npm install --package-lock-only --ignore-scripts`) runs no
+  package code, so it needs no local-execution fence.
+- **Updating can change versions, not just the base.** A re-resolved range or a Dependabot
+  rebase can bring a newer release (on 2026-12-20 that put 69 unvetted versions on main),
+  which is why every head is re-vetted. On exit 2, investigate, run
+  `vet.mjs <n> --resolve "<evidence>"`, and restart the train with the remaining PRs. For
+  a new version of a direct dependency, also re-read its changelog from the vetted version
+  (step 1, Migrate).
+- **Exits 7 and 8 need you.** Exit 7 is a `package.json` conflict, or a dropped update on
+  a branch Dependabot will no longer rebase: merge main in by hand. Exit 8 is a PR that is
+  not a plain Dependabot npm PR; the train never touches those.
 
-If Dependabot closes a
-queued PR mid-train as **superseded by a newer version**, that's benign — count it as
-handled and triage the successor PR next cycle, don't chase it now.
-Dependabot stops rebasing a PR once it carries someone else's commits (and
-`@dependabot recreate` would drop them): for a PR you pushed to, merge `main` into it
-yourself instead.
+A PR the train pushed to is no longer a pure Dependabot PR. The deps-agent's `author` hard
+gate fails on it and Dependabot stops rebasing it (and `@dependabot recreate` would drop our
+commit). That is expected: the train merges it in the same run.
+
+If Dependabot closes a queued PR mid-train as **superseded by a newer version**, that's
+benign. The train skips closed PRs: count it as handled and triage the successor next
+cycle.
 
 ### 4. Adoptable new features — POLICY: open a tracking issue/todo
 
@@ -219,7 +259,8 @@ Then list: merged, escalated (with the open questions), and tracking issues open
 - Never run a PR's dependency code on this machine unless it passed the local-execution
   fence (step 2).
 - **Pre-authorized** (no need to ask): pushing non-Dependabot commits to a PR branch
-  (merging `main` in, aligning peer packages, migration changes); merging over a
+  (merging `main` in, which includes the train's merge-and-regenerate commits, aligning
+  peer packages, migration changes); merging over a
   `deps:needs-human` label once you have resolved its causes; removing that label after
   the merge; closing duplicate feature issues.
 - Never merge a PR labeled `deps:hold`, and never resolve a hard stop yourself.
@@ -227,3 +268,5 @@ Then list: merged, escalated (with the open questions), and tracking issues open
 - Never edit `.github/workflows/`, `.env`, `infra/`, or `docs/architecture.md` to make a bump
   pass — those are protected; escalate instead.
 - One PR's failure must not block triage of the others — continue and report.
+- The ledger (`.local/deps-vet/ledger.json`) is append-only, written only by `vet.mjs`.
+  Never edit it by hand to get past a flag: investigate, then use `--resolve`.
