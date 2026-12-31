@@ -3,7 +3,7 @@ export const meta = {
   description:
     'Build read-only triage dossiers for open Dependabot PRs — one cheap worker per PR digests the diff, changelog, our real usage, and CI status into a structured dossier; all decisions and mutations stay with the orchestrator',
   whenToUse:
-    'Invoked by /babysit-deps when more than one Dependabot PR is open. Pass via args: prs ([{number, title}] from `gh pr list --author "app/dependabot"`) and mainCi (one-line summary of main\'s current CI baseline from Phase A.5, so N workers don\'t each re-analyze one pre-existing failure). Workers are STRICTLY read-only: no checkout, no merge, no push, no file edits — the orchestrator (Fable) walks the returned dossiers serially and does all merging/fixing/escalating itself. NOT for a single PR (triage it inline, the fan-out is overhead) and NOT a substitute for the merge policy in .claude/commands/babysit-deps.md.',
+    "Invoked by /babysit-deps when more than one Dependabot PR needs a dossier. Pass via args: prs (the `dossierPrs` list from `node .claude/scripts/deps/triage.mjs`: patch-only PRs with green CI are excluded, they get vet.mjs + CI only) and mainCi (one-line summary of main's current CI baseline from Phase A.5, so N workers don't each re-analyze one pre-existing failure). Workers are STRICTLY read-only: no checkout, no merge, no push, no file edits — the orchestrator (Fable) walks the returned dossiers serially and does all merging/fixing/escalating itself. NOT for a single PR (triage it inline, the fan-out is overhead) and NOT a substitute for the merge policy in .claude/commands/babysit-deps.md.",
   phases: [
     {
       title: 'Dossiers',
@@ -207,6 +207,6 @@ return {
   dossiers,
   failedPrs,
   reminders: {
-    note: 'Fable to now: walk the dossiers SERIALLY per the /babysit-deps policy — combine packageRisk with the CI evidence yourself (a red that matches the main baseline is non-attributable to the PR). Merge with `gh pr merge --squash --auto`, one at a time; immediately after each merge, comment `@dependabot rebase` on ALL remaining PRs so rebases overlap the next wait, then re-check mergeable/mergeStateStatus before acting (siblings share package-lock.json; a PR Dependabot closes mid-train as superseded by a newer version is benign — count it handled, triage the successor next cycle). Local `gh pr checkout` only for CI failures that do NOT match the baseline. Triage any failedPrs inline.',
+    note: 'Fable to now: walk the dossiers SERIALLY per the /babysit-deps policy — combine packageRisk with the CI evidence yourself (a red that matches the main baseline is non-attributable to the PR). Vet every PR with `node .claude/scripts/deps/vet.mjs <n>` (full checks on versions new to the ledger, plus the code review from a matching deps-agent record), resolve flags with `--resolve`, then merge them with `node .claude/scripts/deps/train.mjs <n>...` (brings each branch up to date itself, re-vets, merges at the vetted SHA; a PR Dependabot closes mid-train as superseded is benign — triage the successor next cycle). Local `gh pr checkout` only for CI failures that do NOT match the baseline. Triage any failedPrs inline.',
   },
 };

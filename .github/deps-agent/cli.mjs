@@ -46,13 +46,10 @@ import {
   updatesKey,
 } from './gate.mjs';
 import {
-  MARKER,
   clampAssessment,
-  decodeRecord,
   featureIssueTitle,
   featuresMarker,
   featuresMarkersIn,
-  fromApp,
   latestRecheckAt,
   neutralize,
   pushHistory,
@@ -62,6 +59,7 @@ import {
   renderOverride,
   renderRecheck,
   renderRecord,
+  recordFrom,
 } from './record.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -160,6 +158,9 @@ const slimPackument = (doc) => ({
         installCmd: installCmd(m),
         // Per version, not the package's latest: provenance is checked against it.
         repo: normalizeRepo(m.repository),
+        // Who could publish this version: the /babysit-deps publisher hard stop compares
+        // the next version's publisher against it.
+        maintainers: (m.maintainers ?? []).map((x) => (typeof x === 'string' ? x.split(' ')[0] : x.name)),
       },
     ]),
   ),
@@ -181,8 +182,10 @@ const packument = (name) => {
  * @param {{name: string, from: string|null, to: string}[]} changes - lock.changed
  * @param {Map<string, string>} directTo - declared package name -> its declared version
  * @returns {Promise<object[]>} one registry fact per change
+ * Exported for the /babysit-deps helpers (.claude/scripts/deps/vet.mjs), which run the
+ * same registry checks locally.
  */
-async function registryFacts(changes, directTo) {
+export async function registryFacts(changes, directTo) {
   const facts = new Array(changes.length);
   let next = 0;
   const worker = async () => {
@@ -221,8 +224,13 @@ const commitMessage = (sha) => gitCommit(sha).message;
 const checkRunsFor = (sha) =>
   latestCheckRuns(apiPaged(`repos/${REPO}/commits/${sha}/check-runs?per_page=100`, 'check_runs'));
 
-/** GitHub Advisory Database malware entries affecting any of the `name@version` specs. */
-function malwareAdvisories(specs) {
+/**
+ * GitHub Advisory Database malware entries affecting any of the `name@version` specs.
+ * Exported for the /babysit-deps helpers (.claude/scripts/deps/vet.mjs).
+ * @param {string[]} specs - `name@version` specs
+ * @returns {string[]} one `GHSA-id (packages)` entry per advisory
+ */
+export function malwareAdvisories(specs) {
   const hits = [];
   for (let i = 0; i < specs.length; i += 100) {
     const affects = encodeURIComponent(specs.slice(i, i + 100).join(','));
@@ -329,10 +337,7 @@ const dependabotPrs = () =>
 const prComments = (number) => apiPaged(`repos/${REPO}/issues/${number}/comments?per_page=100`);
 
 /** The agent's sticky record comment: only comments by our App are trusted. */
-function findRecord(number, comments = prComments(number)) {
-  const comment = comments.find((c) => fromApp(c, BOT) && c.body.includes(MARKER));
-  return { comment, record: comment ? decodeRecord(comment.body) : null };
-}
+const findRecord = (number, comments = prComments(number)) => recordFrom(comments, BOT);
 
 const COVERAGE = ['none', 'partial', 'full'];
 /** The best coverage package-diffs made possible: none if every diff failed or there is no

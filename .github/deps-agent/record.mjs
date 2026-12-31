@@ -103,6 +103,18 @@ export function fromApp(c, bot) {
 }
 
 /**
+ * The sticky record comment and its decoded payload, from App-authored comments only.
+ * Shared by cli.mjs and the /babysit-deps helpers (.claude/scripts/deps/io.mjs).
+ * @param {{body: string, user: {login: string, type: string}}[]} comments - PR comments
+ * @param {string} bot - the App's bot login
+ * @returns {{comment: object|undefined, record: object|null}} the record comment and payload
+ */
+export function recordFrom(comments, bot) {
+  const comment = comments.find((c) => fromApp(c, bot) && c.body.includes(MARKER));
+  return { comment, record: comment ? decodeRecord(comment.body) : null };
+}
+
+/**
  * An owner override approves one evaluated state, not a package name: the declared
  * versions, the exact set of introduced lockfile versions, and the soft rules that were
  * failing when the owner looked. Anything that changes after that (a rebase that pulls new

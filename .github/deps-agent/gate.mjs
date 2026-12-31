@@ -237,7 +237,7 @@ export function diffLockfiles(base, head) {
  * "npm:string-width@4"`) is installed under the alias path but published under
  * `entry.name`: registry and malware lookups need the real name.
  */
-function packageName(key, entry) {
+export function packageName(key, entry) {
   return entry.name ?? key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
 }
 
@@ -251,16 +251,23 @@ function packageName(key, entry) {
  * @param {string} p.to - introduced version
  * @param {boolean} p.direct - declared by the PR
  * @param {{time: Record<string, string>, versions: Record<string, {attested: boolean,
- *   publisher: string|null, installCmd: string|null, repo: string|null}>}|null} p.doc
+ *   publisher: string|null, installCmd: string|null, repo: string|null,
+ *   maintainers?: string[]}>}|null} p.doc
  *   slimmed packument; null when the registry did not answer (an outage), as opposed to an
  *   answer without this version: the gate waits on the first and escalates on the second
- * @returns {object} the registry fact the gate rules read
+ * @returns {{name: string, from: string|null, version: string, direct: boolean,
+ *   publishedAt: string|null, prevAttested: boolean, attested: boolean,
+ *   prevPublisher: string|null, publisher: string|null, prevMaintainers: string[]|null,
+ *   prevInstallCmd: string|null, installCmd: string|null, prevRepo: string|null,
+ *   repo: string|null, repoUrl: string|null, registryError: boolean}} the registry fact
+ *   the gate rules read
  */
 export function registryFact({ name, from, to, direct, doc }) {
   const prev = from ? doc?.versions?.[from] : null;
   const cur = doc?.versions?.[to];
   return {
     name,
+    from,
     version: to,
     direct,
     publishedAt: doc?.time[to] ?? null,
@@ -268,6 +275,7 @@ export function registryFact({ name, from, to, direct, doc }) {
     attested: Boolean(cur?.attested),
     prevPublisher: prev?.publisher ?? null,
     publisher: cur?.publisher ?? null,
+    prevMaintainers: prev?.maintainers ?? null,
     prevInstallCmd: prev?.installCmd ?? null,
     installCmd: cur?.installCmd ?? null,
     prevRepo: prev?.repo ?? null,
@@ -586,6 +594,81 @@ function codeReviewRule(assessment, diffsExpected) {
 }
 
 /**
+ * The rules that read only lockfile, registry and malware-feed facts, keyed by rule id.
+ * evaluateRules() places each where it belongs in the record; the /babysit-deps helpers
+ * (.claude/scripts/deps/vet.mjs) evaluate them alone, without any PR-shape facts.
+ * @param {object} f
+ * @param {{added: string[], newInstallScripts: string[], foreignSources?: string[],
+ *   changed: {name: string, from: string|null, to: string, installScript: boolean}[]}} f.lock
+ *   result of diffLockfiles
+ * @param {object[]} f.registry - registryFact() per introduced version to check
+ * @param {string[]|null} f.malware - malware advisories (null = feed unavailable)
+ * @param {Date} f.now - evaluation time
+ * @param {string|null} [f.cooldownWaitSince] - when the PR started waiting on young versions
+ * @returns {Record<'sources'|'malware'|'installScripts'|'newPackages'|'registry'|'cooldown'|'provenance'|'publisher',
+ *   {id: string, kind: string, status: string, detail: string}>} rule results by id
+ */
+export function supplyChainRules(f) {
+  const scripts = installScriptChanges(f.lock, f.registry);
+  // An npm registry outage leaves facts empty, not suspicious: rules that read them skip
+  // those entries, and the cooldown rule keeps the PR waiting until the registry answers.
+  const reachable = [];
+  const unreachable = [];
+  for (const r of f.registry) (r.registryError ? unreachable : reachable).push(r);
+  return {
+    sources: unless(
+      'sources',
+      f.lock.foreignSources ?? [],
+      'not resolved from registry.npmjs.org',
+      'every introduced version resolves from registry.npmjs.org',
+    ),
+    malware: f.malware
+      ? unless('malware', f.malware, 'malware advisory', 'no malware advisory for any introduced version')
+      : result('malware', 'pending', 'malware feed unavailable, retrying next run'),
+    installScripts: unless(
+      'installScripts',
+      scripts.offenders,
+      'install-time code',
+      scripts.trusted.length
+        ? `trusted install script unchanged, with provenance: ${scripts.trusted.join(', ')}`
+        : 'no install script added or updated',
+    ),
+    newPackages: result(
+      'newPackages',
+      TRI[f.lock.added.length <= LIMITS.maxNewPackages],
+      `${f.lock.added.length} new package(s) in lockfile`,
+    ),
+    // An npm registry outage is its own transient rule, not a cooldown state: transient
+    // rules can never be waived, so a waived cooldown failure on one package cannot hide
+    // the fact that another package's install script and provenance were never checked.
+    registry: unreachable.length
+      ? result('registry', 'pending', `npm registry unavailable for: ${unreachable.map(label).join(', ')}`)
+      : result('registry', 'pass', 'npm registry answered for every introduced version'),
+    cooldown: cooldownRule(reachable, f.now, f.cooldownWaitSince),
+    provenance: unless(
+      'provenance',
+      reachable.flatMap((r) => {
+        if (repoChanged(r)) return [`${label(r)} (source repo ${r.prevRepo} → ${r.repo})`];
+        return r.prevAttested && !r.attested ? [`${label(r)} (provenance dropped)`] : [];
+      }),
+      'provenance regression',
+      'no provenance drop or source-repo change in any introduced version',
+    ),
+    // Direct packages only: maintainer rotation in transitive packages is common enough
+    // that it would escalate most bumps; transitive versions get cooldown, provenance,
+    // malware and (within budget) the code review instead.
+    publisher: unless(
+      'publisher',
+      reachable
+        .filter((r) => r.direct && (!r.publisher || (r.prevPublisher && r.publisher !== r.prevPublisher)))
+        .map((r) => `${r.name} (${r.prevPublisher ?? '?'} → ${r.publisher ?? '?'})`),
+      'publisher changed',
+      'same npm publisher as the previous version',
+    ),
+  };
+}
+
+/**
  * Evaluate every gate rule against collected facts.
  * @param {object} f - facts gathered by cli.mjs `collectFacts`
  * @param {string} f.author - PR author login
@@ -623,12 +706,7 @@ export function evaluateRules(f) {
   }));
   const injected = Boolean(f.assessment?.injectionSuspected);
   const targets = diffTargets(f);
-  const scripts = installScriptChanges(f.lock, f.registry);
-  // An npm registry outage leaves facts empty, not suspicious: rules that read them skip
-  // those entries, and the cooldown rule keeps the PR waiting until the registry answers.
-  const reachable = [];
-  const unreachable = [];
-  for (const r of f.registry) (r.registryError ? unreachable : reachable).push(r);
+  const sc = supplyChainRules(f);
 
   return [
     authorRule(f),
@@ -639,12 +717,7 @@ export function evaluateRules(f) {
           `${f.registryOverflow} introduced versions, more than the ${LIMITS.maxVerifiableVersions} the agent can verify (provenance, publisher, cooldown)`,
         )
       : result('scale', 'pass', 'every introduced version was checked against the registry'),
-    unless(
-      'sources',
-      f.lock.foreignSources ?? [],
-      'not resolved from registry.npmjs.org',
-      'every introduced version resolves from registry.npmjs.org',
-    ),
+    sc.sources,
     result('ecosystem', TRI[f.branch.startsWith(NPM_BRANCH_PREFIX)], `branch ${f.branch}`),
     result(
       'injection',
@@ -667,54 +740,18 @@ export function evaluateRules(f) {
         )
       : result('manifest', 'fail', 'no updated-dependencies metadata in the commit'),
     checksRule(f.checks, f.headCommittedAt, f.now),
-    f.malware
-      ? unless('malware', f.malware, 'malware advisory', 'no malware advisory for any introduced version')
-      : result('malware', 'pending', 'malware feed unavailable, retrying next run'),
+    sc.malware,
     result(
       'semver',
       TRI[!bumps.some((u) => u.kind === 'major')],
       bumps.map((u) => `${u.name} ${u.from ?? '?'}→${u.to ?? '?'} (${u.kind})`).join('; '),
     ),
-    unless(
-      'installScripts',
-      scripts.offenders,
-      'install-time code',
-      scripts.trusted.length
-        ? `trusted install script unchanged, with provenance: ${scripts.trusted.join(', ')}`
-        : 'no install script added or updated',
-    ),
-    result(
-      'newPackages',
-      TRI[f.lock.added.length <= LIMITS.maxNewPackages],
-      `${f.lock.added.length} new package(s) in lockfile`,
-    ),
-    // An npm registry outage is its own transient rule, not a cooldown state: transient
-    // rules can never be waived, so a waived cooldown failure on one package cannot hide
-    // the fact that another package's install script and provenance were never checked.
-    unreachable.length
-      ? result('registry', 'pending', `npm registry unavailable for: ${unreachable.map(label).join(', ')}`)
-      : result('registry', 'pass', 'npm registry answered for every introduced version'),
-    cooldownRule(reachable, f.now, f.cooldownWaitSince),
-    unless(
-      'provenance',
-      reachable.flatMap((r) => {
-        if (repoChanged(r)) return [`${label(r)} (source repo ${r.prevRepo} → ${r.repo})`];
-        return r.prevAttested && !r.attested ? [`${label(r)} (provenance dropped)`] : [];
-      }),
-      'provenance regression',
-      'no provenance drop or source-repo change in any introduced version',
-    ),
-    // Direct packages only: maintainer rotation in transitive packages is common enough
-    // that it would escalate most bumps; transitive versions get cooldown, provenance,
-    // malware and (within budget) the code review instead.
-    unless(
-      'publisher',
-      reachable
-        .filter((r) => r.direct && (!r.publisher || (r.prevPublisher && r.publisher !== r.prevPublisher)))
-        .map((r) => `${r.name} (${r.prevPublisher ?? '?'} → ${r.publisher ?? '?'})`),
-      'publisher changed',
-      'same npm publisher as the previous version',
-    ),
+    sc.installScripts,
+    sc.newPackages,
+    sc.registry,
+    sc.cooldown,
+    sc.provenance,
+    sc.publisher,
     // A failed audit run is an outage, not a finding: it waits like the registry and the
     // malware feed, so it can neither ping the owner over a network hiccup nor be waived.
     f.newAdvisories
