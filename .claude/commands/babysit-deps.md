@@ -25,12 +25,12 @@ The deterministic steps are checked-in Node scripts that reuse the deps-agent's 
 `cli.mjs` registry and malware lookups), so local checks and the unattended agent agree.
 Don't re-implement them inline in `/tmp`.
 
-| Script                                | Does                                                                                                                                                                                          | Mutates                                          |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `triage.mjs [<pr>...]`                | One row per open Dependabot PR: declared updates, introduced versions, patch-only, CI, deps-agent record. Prints `dossierPrs` for Phase B                                                     | nothing                                          |
-| `vet.mjs <pr>`                        | Supply-chain verdict for the current head: full checks on versions not yet in the ledger, plus a matching deps-agent record's code review and flags. Exit 0 clean, 2 flags/aging, 3 hard stop | the local ledger (`.local/deps-vet/ledger.json`) |
-| `vet.mjs <pr> --resolve "<evidence>"` | Records the current flags as investigated, for this exact lockfile state. Refuses hard stops and waits                                                                                        | the local ledger                                 |
-| `train.mjs <pr>...`                   | Serial merge train: brings each head up to date with main itself, re-vets, waits for green CI, merges at the vetted SHA                                                                       | pushes to PR branches, merges                    |
+| Script                                | Does                                                                                                                                                                                                            | Mutates                                          |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `triage.mjs [<pr>...]`                | One row per open Dependabot PR: declared updates, introduced versions, patch-only, CI, deps-agent record. Prints `dossierPrs` for Phase B                                                                       | nothing                                          |
+| `vet.mjs <pr>`                        | Supply-chain verdict for the current head: full checks on `name@from→to` transitions not yet in the ledger, plus a matching deps-agent record's code review and flags. Exit 0 clean, 2 flags/aging, 3 hard stop | the local ledger (`.local/deps-vet/ledger.json`) |
+| `vet.mjs <pr> --resolve "<evidence>"` | Records the current flags as investigated, for this exact lockfile state only. Refuses hard stops, waits and held PRs                                                                                           | the local ledger                                 |
+| `train.mjs <pr>...`                   | Serial merge train: brings each head up to date with main itself, re-vets, waits for green CI (re-runs a cancelled run once), merges at the vetted SHA                                                          | pushes to PR branches, merges                    |
 
 - Run them outside the sandbox (`gh` reads the keychain, npm reads the registry). If the
   active `gh` account can't see the repo, set `GH_TOKEN` for one that can.
@@ -99,25 +99,43 @@ except for the hard stops.
 Run `node .claude/scripts/deps/vet.mjs <n>` for every PR. It does the checks below without
 repeating work:
 
-- **Checks only new versions.** Introduced versions missing from the local ledger get the
-  deps-agent's registry rules (cooldown, provenance, publisher, install scripts), the
-  publisher-to-unknown-person check for direct and transitive versions, and `npm audit
-signatures`. Versions vetted before are skipped, except packages that run an install
-  script, which are always re-checked. The lockfile-only rules (sources, new packages)
-  always see the whole lockfile.
-- **Adds the deps-agent record** when it was evaluated on this head commit, or on any head
-  that introduces exactly the same versions (same `lockFingerprint`). It adds what only the
-  record has: its LLM `codeReview` and its other failing fence rules, as flags. It never
-  replaces the local checks: the agent does not check transitive publishers or signatures,
-  and a regenerated lockfile can change `resolved` URLs without changing the fingerprint.
+- **Checks only new transitions.** The ledger is keyed by transition (`name@from→to`), not
+  by version: the publisher, provenance and install-script rules compare a version with the
+  one it replaces, so the same `name@to` reached from another version is checked again.
+  Transitions missing from the ledger get the deps-agent's registry rules (provenance,
+  publisher, install scripts), the publisher-to-unknown-person check for direct and
+  transitive versions, the local cooldown and the signature check. Transitions vetted before
+  are skipped, except packages that run an install script, which are always re-checked. The
+  lockfile-only rules (sources, new packages) always see the whole lockfile.
+- **Local cooldown (7 days, the gate's `LIMITS.cooldownDays`).** A young transitive version
+  waits. A young direct version waits too, unless it is a security fix: some reviewed GitHub
+  advisory affects `name@from` and not `name@to` (the pass names the GHSA ids). A failed
+  advisory lookup counts as no fix. A version the registry answered for without a publish
+  time is a flag. The record's cooldown is ignored: time only helps.
+- **Signature check.** In a scratch directory, `npm ci --ignore-scripts` then
+  `npm audit signatures --json`. Invalid or missing signatures, or an `EINTEGRITY` error from
+  `npm ci`, are hard stops. A network error (`FETCH_ERROR`, `ECONNRESET`, `ETIMEDOUT`, `E5xx`
+  ...) or a failure without a readable result is retried once, then reported as a wait.
+- **Adds the deps-agent record only when it matches**: evaluated on this head commit, or on
+  any head that introduces exactly the same versions (same `lockFingerprint`). It adds what
+  only the record has: its LLM `codeReview` and its other failing fence rules, as flags. A
+  stale record adds nothing. It never replaces the local checks: the agent does not check
+  transitive publishers or signatures, and a regenerated lockfile can change `resolved` URLs
+  without changing the fingerprint.
 - **Always re-queries the malware feed** for every introduced version, because an advisory
-  can appear after vetting.
+  can appear after vetting. A feed outage is a wait, never a pass.
+- **Held PRs** (`deps:hold`) can be vetted to see where they stand (`held: true` in the
+  verdict), but never write the ledger, and `--resolve` refuses them.
 
 Exit 3 is a hard stop (escalate). Exit 2 is a flag to investigate or a version still aging
 (wait). After investigating, record the evidence with `vet.mjs <n> --resolve "<what you
-found>"`. It applies only to that exact lockfile state, so a later re-resolution asks again.
-The script cannot do the LLM code review: that stays the record's `codeReview`, the dossier,
-or your own read of the diff.
+found>"`. It records each current flag's key (rule id + a hash of its full detail) for that
+exact lockfile state only: a later re-resolution, or the same rule failing for another
+reason, asks again. A resolution never marks versions as vetted for other PRs: only a vet run
+that is clean on its own (no flag dropped as resolved) adds transitions to the ledger. Keep
+the evidence in your final report; the ledger stores only the keys. The script cannot do the
+LLM code review: that stays the record's `codeReview`, the dossier, or your own read of the
+diff.
 
 - 🛑 **Hard stop (escalate, never resolve yourself)** when ANY holds for a version the PR
   introduces (direct or transitive):
@@ -131,10 +149,11 @@ or your own read of the diff.
   - a publisher change to an unknown human account: the new version's `_npmUser` is a
     person who is not among the previous version's `maintainers`
     (`npm view <pkg>@<old> maintainers`);
-  - `npm audit signatures` failing. Run it in a scratch directory outside the repo, never
-    in the checkout: copy the PR's `package.json` and `package-lock.json` there, then run
-    `npm ci --ignore-scripts` (downloads only, runs no package code) and
-    `npm audit signatures`.
+  - `npm audit signatures` reporting invalid or missing signatures, or an integrity error.
+    Run it in a scratch directory outside the repo, never in the checkout: copy the PR's
+    `package.json` and `package-lock.json` there, then run `npm ci --ignore-scripts`
+    (downloads only, runs no package code) and `npm audit signatures`. A network failure is
+    not a hard stop: retry later.
 - 🔎 **Investigate and resolve yourself**: provenance or source-repo changes, publisher
   changes between bot accounts (e.g. a move to npm trusted publishing from GitHub Actions),
   cooldown edge cases, and every flag from deps-agent's soft rules (its decision record,
@@ -219,20 +238,40 @@ The policy points:
 - **It merges main in rather than rebasing.** A rebase needs a force push, which
   `.claude/secret-scanner.sh` blocks. PRs are squash-merged, so main ends up the same.
   Regenerating the lockfile (`npm install --package-lock-only --ignore-scripts`) runs no
-  package code, so it needs no local-execution fence.
+  package code, so it needs no local-execution fence. It regenerates with
+  `--min-release-age=7` and one `--min-release-age-exclude=<name>` per declared update
+  (npm >= 11.10), so the regeneration itself picks no release younger than the cooldown
+  besides the PR's own. If no version old enough satisfies a range, npm fails, the merge is
+  aborted and the train stops with exit 7.
+- **It only rides plain PRs.** The train accepts a Dependabot npm PR that touches only
+  `package.json` and `package-lock.json`, and whose commits since main are Dependabot's or
+  its own merge commits (two parents, subject `chore(deps): merge main into ...`). Anything
+  else is exit 8. `vet.mjs` is looser: it only requires a Dependabot npm PR, so a PR with
+  a migration commit can still be vetted.
+- **Fallback rebase request, once.** When regenerating dropped a declared update, the train
+  posts `@dependabot rebase` once and waits up to 3 min for Dependabot's +1 reaction on that
+  comment (exit 6 if none: retry later, or comment `@dependabot recreate`), then up to 90 min
+  for the new head, without re-posting.
+- **CI.** A cancelled CI run is re-run once (`gh run rerun`); a second interruption is exit 9.
+  A rejected push (the branch moved while the train worked) is exit 5, like a head that
+  moves while waiting for CI.
 - **Updating can change versions, not just the base.** A re-resolved range or a Dependabot
   rebase can bring a newer release (on 2026-12-20 that put 69 unvetted versions on main),
   which is why every head is re-vetted. On exit 2, investigate, run
   `vet.mjs <n> --resolve "<evidence>"`, and restart the train with the remaining PRs. For
   a new version of a direct dependency, also re-read its changelog from the vetted version
   (step 1, Migrate).
-- **Exits 7 and 8 need you.** Exit 7 is a `package.json` conflict, or a dropped update on
-  a branch Dependabot will no longer rebase: merge main in by hand. Exit 8 is a PR that is
-  not a plain Dependabot npm PR; the train never touches those.
+- **Exits 7 and 8 need you.** Exit 7 is a `package.json` conflict, a dropped update on a
+  branch Dependabot will no longer rebase, or a failed lockfile regeneration: merge main in
+  by hand. Exit 8 is a PR that is not a plain Dependabot npm PR; the train never touches
+  those.
 
 A PR the train pushed to is no longer a pure Dependabot PR. The deps-agent's `author` hard
-gate fails on it and Dependabot stops rebasing it (and `@dependabot recreate` would drop our
-commit). That is expected: the train merges it in the same run.
+gate fails on it, and Dependabot treats it as "edited by someone else": it stops rebasing
+and updating it. That is expected: the train merges it in the same run. **Recovery** when
+it could not (the train stopped on that PR): comment `@dependabot recreate` to un-freeze it.
+Dependabot rebuilds the branch from scratch, dropping our merge commit, and the PR goes back
+through triage and vet.
 
 If Dependabot closes a queued PR mid-train as **superseded by a newer version**, that's
 benign. The train skips closed PRs: count it as handled and triage the successor next
@@ -269,4 +308,5 @@ Then list: merged, escalated (with the open questions), and tracking issues open
   pass — those are protected; escalate instead.
 - One PR's failure must not block triage of the others — continue and report.
 - The ledger (`.local/deps-vet/ledger.json`) is append-only, written only by `vet.mjs`.
-  Never edit it by hand to get past a flag: investigate, then use `--resolve`.
+  Never edit it by hand to get past a flag: investigate, then use `--resolve`. An old
+  ledger keyed by `versions` is ignored (everything is checked once more).

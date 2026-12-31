@@ -10,14 +10,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   diffLockfiles,
-  failedChecks,
-  latestCheckRuns,
   lockFingerprint,
   parseUpdatedDependencies,
-  pendingChecks,
 } from '../../../.github/deps-agent/gate.mjs';
 import { recordFrom } from '../../../.github/deps-agent/record.mjs';
-import { prShapeProblems } from './lib.mjs';
+import { ciDetailOf, parseLedger, prShapeProblems, trainShapeProblems } from './lib.mjs';
 
 /** Repository root (this file lives in .claude/scripts/deps/). */
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -46,6 +43,25 @@ export function run(cmd, args, opts = {}) {
 }
 export const gh = (args) => run('gh', args);
 export const git = (args, opts) => run('git', args, opts);
+
+/**
+ * Run a command that may fail, without throwing.
+ * @param {string} cmd - executable
+ * @param {string[]} args - arguments (never a shell string)
+ * @param {{cwd?: string}} [opts] - options
+ * @returns {{ok: boolean, stdout: string, stderr: string}} the outcome
+ */
+export function attempt(cmd, args, opts = {}) {
+  try {
+    return { ok: true, stdout: run(cmd, args, opts), stderr: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: String(err.stdout ?? ''),
+      stderr: String(err.stderr ?? err.message),
+    };
+  }
+}
 
 /** Timestamped progress line on stderr, in UTC to match GitHub's timestamps. */
 export const log = (msg) => process.stderr.write(`${new Date().toISOString()} ${msg}\n`);
@@ -93,20 +109,50 @@ export function prState(n) {
 }
 
 /**
- * Refuse anything but a Dependabot npm PR touching only package.json/package-lock.json
- * (lib.mjs prShapeProblems): the scripts run npm on the PR's tree and the train pushes and
- * merges it.
+ * Refuse anything but a Dependabot npm PR (lib.mjs prShapeProblems), for vet.mjs.
  * @param {ReturnType<typeof prInfo>} pr - from prInfo()
  * @returns {string[]} problems; empty when the PR is acceptable
  */
 export const shapeProblems = (pr) =>
-  prShapeProblems({
+  prShapeProblems({ author: pr.author.login, branch: pr.headRefName });
+
+/**
+ * The commits a PR head adds on top of main, oldest last (`git log` order).
+ * @param {string} headSha - PR head commit
+ * @returns {{email: string, parents: number, subject: string}[]} author email, parent count
+ *   and subject of each commit in origin/main..head
+ */
+export function branchCommits(headSha) {
+  git(['fetch', '-q', 'origin', 'main', headSha]);
+  return git(['log', '--format=%ae%x00%P%x00%s', `origin/main..${headSha}`])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [email, parents, subject] = line.split('\0');
+      return { email, parents: parents.split(' ').filter(Boolean).length, subject };
+    });
+}
+
+/**
+ * Refuse a PR the train must not push to or merge (lib.mjs trainShapeProblems): only the
+ * manifest and lockfile changed, and only Dependabot's commits and our merge commits.
+ * @param {ReturnType<typeof prInfo>} pr - from prInfo()
+ * @returns {string[]} problems; empty when the PR is acceptable
+ */
+export const trainShape = (pr) =>
+  trainShapeProblems({
     author: pr.author.login,
     branch: pr.headRefName,
     files: pr.files.map((f) => f.path),
+    commits: branchCommits(pr.headRefOid),
   });
 
-/** Whether a PR carries the hold label (never merged, never vetted). */
+/**
+ * Whether a PR carries the hold label. A held PR is never merged and never recorded in the
+ * ledger; vet.mjs may still inspect it.
+ * @param {{labels: {name: string}[]}} pr - from prInfo() or openDependabotPrs()
+ * @returns {boolean} true when held
+ */
 export const isHeld = (pr) => pr.labels.some((l) => l.name === HOLD_LABEL);
 
 /** Open Dependabot PRs, oldest first. */
@@ -196,34 +242,57 @@ export function findRecord(n) {
 }
 
 /**
- * CI state of a head commit, with the deps-agent's own definition of green: every required
- * check (gate.mjs REQUIRED_CHECKS) succeeded, nothing failed. A cancelled run waits for a
- * re-run, as in the gate.
+ * CI detail of a head commit (lib.mjs ciDetailOf): the deps-agent's definition of green, and
+ * for a cancelled run the Actions run ids to re-run.
+ * @param {string} sha - head commit
+ * @returns {ReturnType<typeof ciDetailOf>} state, interrupted runs and check runs
+ */
+export function ciDetail(sha) {
+  const runs = JSON.parse(
+    gh(['api', '--paginate', '--slurp', `repos/${repo()}/commits/${sha}/check-runs?per_page=100`]),
+  ).flatMap((page) => page.check_runs);
+  return ciDetailOf(runs);
+}
+
+/**
+ * CI state for triage: a cancelled run waits for a re-run, as in the gate.
  * @param {string} sha - head commit
  * @returns {'green'|'red'|'pending'} combined state
  */
 export function ciState(sha) {
-  const runs = JSON.parse(
-    gh(['api', '--paginate', '--slurp', `repos/${repo()}/commits/${sha}/check-runs?per_page=100`]),
-  ).flatMap((page) => page.check_runs);
-  const checks = latestCheckRuns(runs);
-  if (failedChecks(checks).length) return 'red';
-  const interrupted = checks.some(
-    (c) => c.status === 'completed' && ['cancelled', 'stale'].includes(c.conclusion),
-  );
-  return pendingChecks(checks).length || interrupted ? 'pending' : 'green';
+  const { state } = ciDetail(sha);
+  return state === 'interrupted' ? 'pending' : state;
 }
 
 /**
- * The local vetting ledger (.local/, never committed): versions that passed the checks,
- * and flags investigated and resolved per lockfile state.
- * @returns {{versions: Record<string, {at: string, by: string, evidence?: string}>,
- *   resolved: Record<string, string[]>}} ledger
+ * Reviewed (non-malware) GitHub advisories affecting one version, withdrawn ones skipped.
+ * Throws when the lookup fails; vet.mjs then treats the version as no security fix.
+ * @param {string} spec - `name@version`
+ * @returns {string[]} GHSA ids
+ */
+export function securityAdvisories(spec) {
+  const pages = JSON.parse(
+    gh([
+      'api',
+      '--paginate',
+      '--slurp',
+      `advisories?ecosystem=npm&type=reviewed&per_page=100&affects=${encodeURIComponent(spec)}`,
+    ]),
+  );
+  return pages
+    .flat()
+    .filter((a) => !a.withdrawn_at)
+    .map((a) => a.ghsa_id);
+}
+
+/**
+ * The local vetting ledger (.local/, never committed): transitions (`name@from→to`) that
+ * passed the checks, and flag keys investigated and resolved per lockfile fingerprint
+ * (lib.mjs parseLedger; an old `versions` ledger loads as empty).
+ * @returns {ReturnType<typeof parseLedger>} ledger
  */
 export function loadLedger() {
-  if (!existsSync(LEDGER)) return { versions: {}, resolved: {} };
-  const data = JSON.parse(readFileSync(LEDGER, 'utf8'));
-  return { versions: data.versions ?? {}, resolved: data.resolved ?? {} };
+  return parseLedger(existsSync(LEDGER) ? JSON.parse(readFileSync(LEDGER, 'utf8')) : null);
 }
 
 /**
@@ -235,6 +304,7 @@ export function loadLedger() {
 export function saveLedger(ledger) {
   mkdirSync(dirname(LEDGER), { recursive: true });
   const tmp = `${LEDGER}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(ledger, null, 1)}\n`);
+  const { transitions, resolved } = ledger;
+  writeFileSync(tmp, `${JSON.stringify({ transitions, resolved }, null, 1)}\n`);
   renameSync(tmp, LEDGER);
 }

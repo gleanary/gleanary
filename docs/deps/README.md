@@ -308,9 +308,14 @@ never blocks the others.
 - **Hands-on triage:** the `/babysit-deps` Claude Code command uses the same policy. Its
   helper scripts in `.claude/scripts/deps/` import the gate (`supplyChainRules`,
   `diffLockfiles`, `registryFact`), the record parser (`recordFrom`) and the CLI's
-  registry and malware lookups, so local checks match the agent's. A PR the merge train
-  updated (it merges main in and regenerates the lockfile) fails this agent's `author`
-  gate; the train merges it in the same run.
+  registry and malware lookups, so local checks match the agent's. Two deliberate
+  differences: the local cooldown lets a young direct update through when it fixes a
+  reviewed advisory (the gate escalates it instead), and a decision record counts only
+  when it matches the head or its `lockFingerprint`, adding its failing fence rules (not
+  its cooldown) as flags. A PR the merge train updated (it merges main in and regenerates
+  the lockfile with `--min-release-age=7`) fails this agent's `author` gate and is frozen
+  for Dependabot; the train merges it in the same run, and `@dependabot recreate`
+  un-freezes one it could not merge.
 - **Architecture context:** [`architecture.md` §9.5](../architecture.md#95-dependency-updates-deps-agent).
 - **Cost:** one Claude assessment per set of package versions. A Dependabot rebase reuses
   it (every gate is still re-checked on the new commit); a newer version, a policy edit or
